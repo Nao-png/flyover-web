@@ -118,7 +118,9 @@ function makeTable(p0, p1, p2, p3) {
   return t;
 }
 // data（len2 バイト）を、int16 の並び（len1 バイト + 3）に展開する
+let _wasm = null;
 function huffDecode(t, data, len1, len2) {
+  if (_wasm) return _wasm.huffDecode(t, data, len1, len2);
   const out = new Uint8Array(len1 + 3);
   if (len1 < 2) return out;
   const n = len1 >> 1, bits = new Bits(data, len2);
@@ -941,12 +943,16 @@ if (typeof module !== 'undefined') {
   // 受け取るもの: { id, raw, kind: 'c3m' か 'r3d' }。返すもの: { id, glb, ms } か { id, empty: true } か
   // { id, fallback: true }（R3D を読めない区分があった）か { id, error }。どれにも warnings が付く
   let R3D = null;
+  try {
+    importScripts('native-wasm.js');
+    if (typeof loadNativeWasm === 'function') loadNativeWasm('native.wasm').then(w => { _wasm = w; });
+  } catch (_) {}
   onmessage = ({ data: { id, raw, kind } }) => {
     const t0 = performance.now(), warnings = [];
     try {
       let out;
       if (kind === 'r3d') {
-        if (!R3D) { importScripts('r3d.js'); R3D = makeR3D({ decodeClers, processClers }); }
+        if (!R3D) { importScripts('r3d.js'); R3D = makeR3D({ decodeClers, processClers, getWasm: () => _wasm }); }
         out = build(raw, warnings, R3D.parse, true);
       } else out = build(raw, warnings);
       if (out === 'fallback') postMessage({ id, fallback: true, warnings });

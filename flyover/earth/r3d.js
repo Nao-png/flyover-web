@@ -10,7 +10,7 @@
 
 'use strict';
 
-function makeR3D({ decodeClers, processClers }) {
+function makeR3D({ decodeClers, processClers, getWasm = () => null }) {
   const MAGIC = [0x3d, 0x96, 0x59, 0x2e];
   const isByet = (b, i) => b[i] === 0x80 && b[i + 1] === 0x4a && b[i + 2] === 0x00;
   const at = (b, i) => {                       // Python の b[i]（範囲の外は例外）
@@ -116,6 +116,7 @@ function makeR3D({ decodeClers, processClers }) {
     return size.reduce((a, b) => a + b, 0) === 2 ** mx;
   }
   function kBody(by, nbits, p, syms, lns, codes, count, strict) {
+    const w = getWasm(); if (w) return w.kBody(by, nbits, p, syms, lns, codes, count, strict);
     const out = new Float64Array(count);
     if (count === 0) return [out, 0];
     if (lns.length === 1 && lns[0] === 0) { out.fill(syms[0]); return [out, 0]; }
@@ -217,6 +218,7 @@ function makeR3D({ decodeClers, processClers }) {
     return lanes;
   }
   function kFill(bits, vals, n, table) {
+    const w = getWasm(); if (w) return w.kFill(bits, vals, n, table);
     const out = new Float64Array(n), m = vals.length;
     let bad = 0, size = 1;
     for (let k = 0; k < m; k++) size = Math.max(size, vals[k] + 1);
@@ -414,6 +416,7 @@ function makeR3D({ decodeClers, processClers }) {
     return { cor: b, a, V };
   }
   function kReplay(prog, D, n) {
+    const w = getWasm(); if (w) return w.kReplay(prog, D, n);
     const out = new Float64Array(n);
     let last = 0;
     for (let i = 0; i < prog.length; i += 5) {

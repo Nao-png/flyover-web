@@ -27,12 +27,42 @@ BYET ブロックは 80 4A 00 のあとに J（使うレーンのビット、レ
 いないが、予測が当たるところはビット 0 になるので、正しい埋め方ではリテラルが予測と同じになることは
 ない。それで選び、決まらなければ値の範囲が一番狭くなるほうにする。
 """
+import ctypes
 import itertools
 import os
 import struct
 from dataclasses import dataclass
 
 import numpy as np
+
+_native_r3d_body = _native_r3d_fill = _native_r3d_replay = None
+if not os.environ.get("FLYOVER_NO_NATIVE"):
+    _so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_native.so")
+    if os.path.exists(_so):
+        try:
+            _lib = ctypes.CDLL(_so)
+            _native_r3d_body = _lib.r3d_k_body_c
+            _native_r3d_body.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64,
+                ctypes.c_int64, ctypes.c_int, ctypes.c_void_p,
+            ]
+            _native_r3d_body.restype = ctypes.c_int
+
+            _native_r3d_fill = _lib.r3d_k_fill_c
+            _native_r3d_fill.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_int64),
+            ]
+            _native_r3d_fill.restype = ctypes.c_int
+
+            _native_r3d_replay = _lib.r3d_k_replay_c
+            _native_r3d_replay.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p,
+            ]
+            _native_r3d_replay.restype = None
+        except (OSError, AttributeError):
+            _native_r3d_body = _native_r3d_fill = _native_r3d_replay = None
 
 from . import edgebreaker
 from .c3m import C3M, Material, Mesh
@@ -194,6 +224,20 @@ def _k_prefix_free(lns, codes):
     return tot == np.int64(1) << mx
 
 
+def _k_body_native(by, nbits, p, syms, lns, codes, count, strict):
+    by_c = np.ascontiguousarray(by, dtype=np.uint8)
+    s_c = np.ascontiguousarray(syms, dtype=np.int64)
+    l_c = np.ascontiguousarray(lns, dtype=np.int64)
+    c_c = np.ascontiguousarray(codes, dtype=np.int64)
+    out = np.empty(count, dtype=np.int64)
+    st = _native_r3d_body(
+        by_c.ctypes.data, by_c.shape[0], int(nbits), int(p),
+        s_c.ctypes.data, l_c.ctypes.data, c_c.ctypes.data, s_c.shape[0],
+        int(count), 1 if strict else 0, out.ctypes.data,
+    )
+    return out, st
+
+
 @_jit
 def _k_body(by, nbits, p, syms, lns, codes, count, strict):
     """p ビット目から count 個の記号と状態。先の mx ビットで引く表を作り（後の記号が前の記号の区間を
@@ -292,7 +336,11 @@ def _envelope(e, count, width=None, strict=True):
     if h == 0x61000002:                  # 表と本体が続けて入った流れ
         by, nb = _words(e[4:])
         for w in ((width,) if width else (8, 16)):
-            out, st = _k_stream(by, nb, w, count, strict)
+            if _native_r3d_body is not None:
+                syms, lns, codes, p0 = _k_table(by, nb, 0, w, False)
+                out, st = (np.zeros(0, np.int64), (4 if p0 == -1 else 1)) if p0 < 0 else _k_body_native(by, nb, (p0 + 31) // 32 * 32, syms, lns, codes, count, strict)
+            else:
+                out, st = _k_stream(by, nb, w, count, strict)
             if st == 0:
                 return out
             if width:
@@ -309,7 +357,15 @@ def _envelope(e, count, width=None, strict=True):
             P = _envelope(struct.pack("<I", 0x24000000 | (lvl - 1) << 8) + P, pl, 8).astype(np.uint8).tobytes()
         tby, tnb = _words(T[4:])
         pby, pnb = _words(P)
-        out, st = _k_split(tby, tnb, len(T) - 4, pby, pnb, lvl == 0 and pl == 0, count, strict)
+        if _native_r3d_body is not None:
+            out, st = np.zeros(0, np.int64), 5
+            for w in (8, 16):
+                syms, lns, codes, p0 = _k_table(tby, tnb, 0, w, lvl == 0 and pl == 0)
+                if p0 >= 0 and (p0 + 31) // 32 * 4 == len(T) - 4 and _k_prefix_free(lns, codes):
+                    out, st = _k_body_native(pby, pnb, 0, syms, lns, codes, count, strict)
+                    break
+        else:
+            out, st = _k_split(tby, tnb, len(T) - 4, pby, pnb, lvl == 0 and pl == 0, count, strict)
         if st:
             _fail(st)
         return out
@@ -391,7 +447,15 @@ def _k_fill(bits, vals, n, table):
 def _fill(bits, vals, n, mode, with_bad=False):
     if len(bits) < n - 1 or len(vals) == 0 or np.min(vals) < 0:
         raise ValueError("ビットマップかリテラルが足りない")
-    out, ok, bad = _k_fill(np.asarray(bits, np.uint8), np.asarray(vals, np.int64), n, mode == "T")
+    b_c = np.ascontiguousarray(bits, dtype=np.uint8)
+    v_c = np.ascontiguousarray(vals, dtype=np.int64)
+    if _native_r3d_fill is not None:
+        out = np.empty(n, dtype=np.int64)
+        bad_c = ctypes.c_int64(0)
+        ok = bool(_native_r3d_fill(b_c.ctypes.data, v_c.ctypes.data, v_c.shape[0], int(n), 1 if mode == "T" else 0, out.ctypes.data, ctypes.byref(bad_c)))
+        bad = bad_c.value
+    else:
+        out, ok, bad = _k_fill(b_c, v_c, n, mode == "T")
     if not ok:
         raise ValueError("リテラルが足りない")
     return (out, bad) if with_bad else out
@@ -641,7 +705,13 @@ def _pick(prog, opts, n):
         D = _unzz(np.asarray(opts[key], np.int64))
         if len(D) != n:
             raise ValueError("値の数が合わない")
-        o = _k_replay(prog, D, n)
+        if _native_r3d_replay is not None:
+            pr_c = np.ascontiguousarray(prog, dtype=np.int64)
+            d_c = np.ascontiguousarray(D, dtype=np.int64)
+            o = np.empty(n, dtype=np.int64)
+            _native_r3d_replay(pr_c.ctypes.data, pr_c.shape[0], d_c.ctypes.data, int(n), o.ctypes.data)
+        else:
+            o = _k_replay(prog, D, n)
         r = int(o.max() - o.min()) if n else 0
         if best is None or r < best[0]:
             best = (r, o)

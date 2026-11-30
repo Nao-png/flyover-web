@@ -6,11 +6,30 @@ retroplasma/flyover-reverse-engineering の pkg/fly/c3m/internal/huffman.go の�
 （int8・int16・int32 の折り返し、範囲外のシフトは 0）に頼っている。ここでも同じ
 結果になるよう、その振る舞いを関数で再現する。
 """
+import ctypes
 import functools
 import os
 import struct
 
 import numpy as np
+
+_native_huff = None
+if not os.environ.get("FLYOVER_NO_NATIVE"):
+    _so = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_native.so")
+    if os.path.exists(_so):
+        try:
+            _lib = ctypes.CDLL(_so)
+            _fn = _lib.huffman_decode_c
+            _fn.argtypes = [
+                ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            _fn.restype = None
+            _native_huff = _fn
+        except OSError:
+            _native_huff = None
+
 
 try:                     # numba があれば、復号をそちらで（なくても同じ結果で動く）
     from . import _fast
@@ -63,6 +82,9 @@ class Table:
         self.flat_vals = np.array([v for page in self.vals for v in page], np.int64)
         self.flat_lens = np.array([v for page in self.lens for v in page], np.int64)
         self.offs = np.cumsum([0] + [len(page) for page in self.vals[:-1]]).astype(np.int64)
+        self.flat_vals_i32 = np.ascontiguousarray(self.flat_vals, dtype=np.int32)
+        self.flat_lens_i32 = np.ascontiguousarray(self.flat_lens, dtype=np.int32)
+        self.offs_i64 = np.ascontiguousarray(self.offs, dtype=np.int64)
 
     def __len__(self):
         return len(self.vals)
@@ -76,6 +98,17 @@ class Table:
         if len1 < 2:
             return out
         buf = bytes(data[:len2]) + b"\0" * 16
+        if _native_huff is not None:
+            n = len1 // 2
+            words = np.ascontiguousarray(np.frombuffer(buf[:len(buf) // 4 * 4], ">u4"), dtype=np.uint32)
+            res = np.empty(n, dtype=np.uint16)
+            _native_huff(
+                words.ctypes.data, len2, n,
+                self.flat_vals_i32.ctypes.data, self.flat_lens_i32.ctypes.data,
+                self.offs_i64.ctypes.data, res.ctypes.data,
+            )
+            out[:n * 2] = res.tobytes()
+            return out
         if _fast is not None:
             words = np.frombuffer(buf[:len(buf) // 4 * 4], ">u4").astype(np.uint32)
             res = _fast.huffman_decode(words, len2, len1 // 2, self.flat_vals, self.flat_lens, self.offs)

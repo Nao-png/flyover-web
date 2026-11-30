@@ -195,15 +195,19 @@ class Net:
 
     def stats_summary(self):
         st = dict(self.stats)
-        pct = lambda a, q: round(sorted(a)[min(len(a) - 1, int(q * len(a)))]) if a else None
+        def _pct(s, q):
+            return round(s[min(len(s) - 1, int(q * len(s)))]) if s else None
         for k in ("ms", "one_ms"):
-            a = st.pop(k)
-            st[k] = {"n": len(a), "p50": pct(a, 0.5), "p90": pct(a, 0.9), "p99": pct(a, 0.99), "max": round(max(a)) if a else None}
+            s = sorted(st.pop(k))
+            st[k] = {"n": len(s), "p50": _pct(s, 0.5), "p90": _pct(s, 0.9), "p99": _pct(s, 0.99), "max": round(s[-1]) if s else None}
         t0, t1 = st.pop("t0"), st.pop("t1")
         st["span_s"] = round(t1 - t0, 2) if t0 is not None and t1 else None
         st["mbps"] = round(st["bytes"] * 8 / 1e6 / (t1 - t0), 1) if st["span_s"] else None
-        st["by_flight"] = {f"{k}-{k + 15}": {"n": len(a), "p50": pct(a, 0.5), "p90": pct(a, 0.9)}
-                           for k, a in sorted(st["by_flight"].items())}
+        by_flight = {}
+        for k, a in sorted(st["by_flight"].items()):
+            s = sorted(a)
+            by_flight[f"{k}-{k + 15}"] = {"n": len(s), "p50": _pct(s, 0.5), "p90": _pct(s, 0.9)}
+        st["by_flight"] = by_flight
         return st
 
     def get(self, make_url, method="GET", lane="bulk"):

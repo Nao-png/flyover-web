@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, urlparse
 import numpy as np
 
 from . import c3m, glb, huffman, osm, r3d
+from .cache_db import TileCache
 from .client import Client
 from .terrain import DROP, Geoid, Terrain
 
@@ -192,6 +193,7 @@ class Earth:
         self.client = Client(cache_dir=cache_dir)
         self.r3d = r3d and self.client.r3d_source() is not None
         self.cache_dir = cache_dir
+        self.tile_db = TileCache(os.path.join(cache_dir, "tiles.sqlite"))
         self.pool = ThreadPoolExecutor(jobs)
         # C3M の展開は重い（密な街で 1 枚 0.1 秒ほど、numba がなければ 0.3 秒ほど）ので、プロセスを
         # 分けて並べる。コアを多く使うとブラウザの描画と取り合い、1 つ 140 MB ほどメモリも使うので、
@@ -233,13 +235,14 @@ class Earth:
             return None
         hevc, night = hevc and self.r3d, night and self.r3d
         kind = ("glb98_20h" if hevc else "glb98_20") + ("n" if night else "") if self.r3d else "glb4"   # 作り方を変えたら番号を上げる
-        d = os.path.join(self.cache_dir, kind, f"{region['region']}_{region['version']}", str(z))
-        path = os.path.join(d, f"{x}_{y}.glb")
+        ckey = f"{kind}/{region['region']}_{region['version']}/{z}/{x}_{y}.glb"
         t0 = time.perf_counter()
         with self._lock(("glb", z, x, y, hevc, night)):
             timing["wait"] = (time.perf_counter() - t0) * 1000
-            if os.path.exists(path) and not self.client.nocache:
-                return open(path, "rb").read() or None
+            if not self.client.nocache:
+                cached = self.tile_db.get(ckey)
+                if cached is not None:
+                    return cached or None
             t0 = time.perf_counter()
             out = None
             if self.r3d and z >= R3D_MIN_ZOOM:
@@ -256,10 +259,7 @@ class Earth:
                 t1 = time.perf_counter()
                 out = self.cpu.submit(build_glb, raws, f"{z}/{x}/{y}").result()
             timing["fetch"], timing["build"] = (t1 - t0) * 1000, (time.perf_counter() - t1) * 1000
-            os.makedirs(d, exist_ok=True)
-            tmp = f"{path}.{threading.get_ident()}.tmp"
-            open(tmp, "wb").write(out or b"")
-            os.replace(tmp, path)
+            self.tile_db.put(ckey, out or b"")
             return out
 
     def c3m_raw(self, z, x, y):
@@ -290,18 +290,15 @@ class Earth:
         out = _pack_raw(raws)
         if not out or not shade:
             return out
-        d = os.path.join(self.cache_dir, "r3dshade1" + ("n" if night else ""), f"{region['region']}_{region['version']}", str(z))
-        path = os.path.join(d, f"{x}_{y}.bin")
+        skey = f"r3dshade1{'n' if night else ''}/{region['region']}_{region['version']}/{z}/{x}_{y}.bin"
         t0 = time.perf_counter()
         with self._lock(("shade", z, x, y, night)):
-            if os.path.exists(path) and not self.client.nocache:
-                block = open(path, "rb").read()
+            cached = None if self.client.nocache else self.tile_db.get(skey)
+            if cached is not None:
+                block = cached
             else:
                 block = self.cpu.submit(shade_block, raws, night).result()
-                os.makedirs(d, exist_ok=True)
-                tmp = f"{path}.{threading.get_ident()}.tmp"
-                open(tmp, "wb").write(block)
-                os.replace(tmp, path)
+                self.tile_db.put(skey, block)
         timing["shade"] = (time.perf_counter() - t0) * 1000
         return out + block
 
