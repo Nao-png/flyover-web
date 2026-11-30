@@ -147,10 +147,12 @@ const NIGHT_T = {
 };
 // 動く車の光（夜景のとき。?traffic=0 で止める）。動かすために、止まっていても 0.1 秒ごとに描き直す
 const TRAFFIC = params.get('traffic') !== '0';
+// 夜の描き方を使う光（夜景と夕暮れ）の線形 HDR（rgba16float）描画。?hdr=0 で従来の 8-bit 描画と比べる
+const HDR_NIGHT = NIGHTLIKE && params.get('hdr') !== '0';
 // 光のにじみ（gpu-bloom.js）。夜は既定で使う。?bloom=0 で使わない、?bloom=1 で昼も。?bloom=0.5 などで強さ（既定 1）
 const BLOOM = params.get('bloom') === null ? NIGHTLIKE : params.get('bloom') !== '0';
 const BLOOM_STRENGTH = num('bloom', 0) > 0 && params.get('bloom') !== '1' ? num('bloom', 1) : 1;
-const BLOOM_THRESHOLD = NIGHTLIKE ? 0.4 : 0.2;   // 夜は低いと街の明かり全体がにじんで白くぼやける
+const BLOOM_THRESHOLD = HDR_NIGHT ? 1.0 : NIGHTLIKE ? 0.4 : 0.2;   // 線形 HDR では 1.0 超の強い光源だけににじみを掛ける
 // 画面の上の光芒（gpu-godrays.js）。昼と朝夕に使う（夜は使わない）。?godrays=0 で使わない、?godrays=1 などで強さ（既定 0.35。
 // 太陽が隠れていないときは光芒が太陽のまわりの光のかたまりになり、大気の太陽のまわりの明るさと重なるので控えめに）
 const GODRAYS = NIGHTLIKE ? 0 : Math.max(num('godrays', 0.35), 0);
@@ -219,7 +221,7 @@ const NIGHT_SKY_WGSL = !NIGHT ? '' : /* wgsl */`
 const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
 // 雲を出すか（画面のボタンと C キーで切り替える。選んだものはブラウザーに取っておく）
 let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } catch (e) { return true; } })();
-const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
+const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR_NIGHT) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
 // ライトアップする塔: [緯度, 経度, 地面の楕円体高 [m], 高さ [m], 根元の半分の幅 [m], 上の半分の幅 [m], 色]。
 // 東京タワーは夜、下から橙の光で照らす（ランドマークライト）。塔の形（下が広く上が細い）に入る面を光らせる
 // 地面の楕円体高は、メッシュの地面を拾って測った値（海の高さ 18 m + ジオイド高 38 m ほど。前は 20 m で、35 m 高く
@@ -269,20 +271,37 @@ fn nightGrade(c: vec3f) -> vec3f {
   return c * mix(vec3f(1.0), vec3f(0.8, 0.95, 1.3), k) + vec3f(0.0, 0.006, 0.014) * k;
 }
 `;
-const ATMO_BASE_WGSL = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
-  .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
-  .replace('  return Aer(t, S * fr.balance.w);', NIGHT ? `  return Aer(t, S * ${f4(1 + (0.2 - 1) * DUSK_K)} * fr.balance.w);` : '  return Aer(t, S * fr.balance.w);')
-  // 夜は、暗い所だけを紺色寄りに（色の仕上げ。明るさの曲線をかけたあとの値で、暗いほど強く。明かりの色は変えない）
-  .replace('  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));',
-    NIGHT ? '  return nightGrade(pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2)));' : '  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));')
-  .replace('  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));',
-    NIGHT ? '  return nightGrade(pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2)));' : '  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));')
-  .replace('  return vec4f(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2)), 1.0);',
-    NIGHT ? '  return vec4f(nightGrade(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2))), 1.0);' : '  return vec4f(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2)), 1.0);')
-  .replace('  let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);', CLOUD.sky
-    // 塔の上のほう（雲より手前なので、雲を重ねたあとに）
-    + (NIGHT ? `\n  L += untone(min(towerGlow(v * 1.0e6) * ${NIGHT_GAIN}, vec3f(0.9))) / fr.balance.w;` : '')
-    + '\n  let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);')
+const ATMO_BASE_WGSL = (() => {
+  let s = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
+    .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
+    .replace('  return Aer(t, S * fr.balance.w);', NIGHT ? `  return Aer(t, S * ${f4(1 + (0.2 - 1) * DUSK_K)} * fr.balance.w);` : '  return Aer(t, S * fr.balance.w);')
+    .replace('  let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);', CLOUD.sky
+      // 塔の上のほう（雲より手前なので、雲を重ねたあとに）
+      + (NIGHT ? (HDR_NIGHT ? `\n  L += toHdr(towerGlow(v * 1.0e6) * ${NIGHT_GAIN}) / fr.balance.w;` : `\n  L += untone(min(towerGlow(v * 1.0e6) * ${NIGHT_GAIN}, vec3f(0.9))) / fr.balance.w;`) : '')
+      + '\n  let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);');
+  if (HDR_NIGHT) {
+    s = s
+      .replace('struct Aer {', 'fn toHdr(l: vec3f) -> vec3f {\n  let lo = untone(min(l, vec3f(0.65)));\n  let hi = max(l - 0.65, vec3f(0.0)) * 2.4;\n  return lo + hi;\n}\nstruct Aer {')
+      .replace('  if (fr.cam0.w < 1.5) { return c; }\n  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));',
+        '  let h = toHdr(pow(max(c, vec3f(0.0)), vec3f(2.2)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));')
+      .replace('  if (fr.cam0.w < 1.5) { return pow(l, vec3f(1.0 / 2.2)); }\n  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));',
+        '  let h = toHdr(max(l, vec3f(0.0)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));')
+      .replace('  if (fr.cam0.w < 0.5) { return vec4f(0.043, 0.102, 0.18, 1.0); }',
+        '  if (fr.cam0.w < 0.5) { return vec4f(untone(pow(vec3f(0.043, 0.102, 0.18), vec3f(2.2))), 1.0); }')
+      .replace('  return vec4f(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2)), 1.0);',
+        '  return vec4f(max(L * bal * fr.balance.w, vec3f(0.0)), 1.0);');
+  } else if (NIGHT) {
+    // 夜は、暗い所だけを紺色寄りに（色の仕上げ。明るさの曲線をかけたあとの値で、暗いほど強く。明かりの色は変えない）
+    s = s
+      .replace('  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));',
+        '  return nightGrade(pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2)));')
+      .replace('  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));',
+        '  return nightGrade(pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2)));')
+      .replace('  return vec4f(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2)), 1.0);',
+        '  return vec4f(nightGrade(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2))), 1.0);');
+  }
+  return s;
+})()
   + `const NIGHT_HAZE = ${v3w(NIGHT ? NIGHT_HAZE_RGB : [0, 0, 0])};
 // 街明かりで照らされたかすみの光: カメラのまわりの夜の明るさ（fr.sunP.y。0 が海や山、1 が大きな街の真ん中。cityGlow）で
 // 0.3〜1.7 倍（街の真ん中ほど地平線とかすみが暖かく明るく、海や山の方は暗い）
@@ -883,7 +902,7 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
       let lcol = select(vec3f(0.9, 0.93, 1.0), vec3f(1.0, 0.55, 0.2), hk < mix(0.45, 0.6, major));
       let pool = exp(-(ds * ds + dl * dl * 0.6) / 40.0);
       let roadF = 1.0 + 1.2 * pow(1.0 - max(dot(-normalize(rel), n), 0.0), 3.0);
-      rowL = lcol * (lamp * 2.2 + pool * 0.14 * roadF) * onSide;
+      rowL = lcol * (lamp * ${HDR_NIGHT ? '3.0' : '2.2'} + pool * 0.14 * roadF) * onSide;
     }
     let roadGlowF = 1.0 + 0.8 * pow(1.0 - max(dot(-normalize(rel), n), 0.0), 3.0);
     add += (sparkles(vec2f(e, nn), jxS, jyS, mix(70.0, 50.0, major), mix(0.18, 0.3, major) * (1.0 + 0.8 * shop), true, mix(0.45, 0.6, major)) * (1.0 - 0.75 * rowK)
@@ -911,7 +930,7 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
       if (length(ax) > 0.5) {
         let q = vec2f(dot(p, cx), dot(p, ax) - sgn * 14.0 * fr.ngrid.w);   // 時速 50 km ほど
         let away = dot(ax * sgn, rel) > 0.0;
-        add += sparkles(q, vec2f(dot(dpx, cx), dot(dpx, ax)), vec2f(dot(dpy, cx), dot(dpy, ax)), 50.0, 0.5, true, select(-2.0, -3.0, away)) * cars;
+        add += sparkles(q, vec2f(dot(dpx, cx), dot(dpx, ax)), vec2f(dot(dpy, cx), dot(dpy, ax)), 50.0, 0.5, true, select(-2.0, -3.0, away)) * cars${HDR_NIGHT ? ' * 1.35' : ''};
         // 近〜中景: 進行方向前方のヘッドライト路面照射帯と後方の赤い尾灯照り返し
         let beamK = (1.0 - smoothstep(1.5, 5.0, fp)) * cars;
         if (beamK > 0.0) {
@@ -1026,7 +1045,7 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
       let dotk = max(1.0 - smoothstep(1.2, 2.2, length(pix)), 1.0 - smoothstep(1.0, 1.5, length(dd)));   // 2 画素か 1.5 m の大きいほう
       let ph = nightHash(vec3f(ac, 107.0));
       let blink = 0.25 + 0.75 * pow(0.5 + 0.5 * sin((fr.ngrid.w / 1.6 + ph) * 6.2832), 3.0);
-      win += vec3f(1.0, 0.04, 0.02) * dotk * blink * 4.0;
+      win += vec3f(1.0, 0.04, 0.02) * dotk * blink * ${HDR_NIGHT ? '4.8' : '4.0'};
     }
   }
   let wall = wallA;
@@ -1041,6 +1060,14 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let r = nightHash(run);
     let r2 = nightHash(run + vec3f(17.0, 31.0, 7.0));
     let fine = nightHash(vec3f(fl, floor(e / 1.6), floor(nn / 1.6)));
+    // 個別窓単位（2.2 m 刻み）の消灯・明るさムラで、大きな均一ブロックを割る
+    let paneH = nightHash(vec3f(fl, floor(e / 2.2), floor(nn / 2.2) + 59.0));
+    let paneMul = mix(select(mix(0.45, 1.25, paneH), select(0.06, mix(0.3, 1.3, paneH), paneH > 0.25), b2 < 0.7), 1.0, blur);
+    // 高層ビルの暗い機械室階（12〜17 階おきに 1 階分をほぼ消灯）と、1〜2 階の暖かいロビー
+    let mechPeriod = 12.0 + floor(b1 * 6.0);
+    let mechFl = floor(fl - 2.0) - mechPeriod * floor((fl - 2.0) / mechPeriod);
+    let isMech = select(1.0, 0.04, hg > 25.0 && fl > 6.0 && mechFl < 0.5 && b2 >= 0.45);
+    let lobby = smoothstep(0.5, 1.2, hg) * (1.0 - smoothstep(6.0, 8.5, hg));
     // 遠くで窓の格子がならされる（blur）と、壁が一様な灰色に見えるので、つく割合を 3 分の 1 ほどに減らして明るさを 2.5 倍にし、
     // 窓の明かりが点々と見えるようにする（光の量はほぼ同じ）
     // オフィスビル（b2 >= 0.7）はフロア単位の点灯傾向を混ぜ、残業フロアの横帯点灯を再現
@@ -1048,14 +1075,19 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let frac = clamp(${WINDOWS_ON.toFixed(3)} * (0.2 + 1.7 * b1 * b1) * flBias, 0.0, 0.95) * mix(1.0, 0.35, blur) * mix(0.3, 1.15, city)
                * select(${f4(NIGHT_T.office)}, ${f4(NIGHT_T.home)}, b2 < 0.7);   // 時刻: オフィス（白い LED）と住まい（暖かい白）
     let on = select(0.012, (0.35 + 1.3 * r2 * r2) * (0.75 + 0.5 * fine), r < frac);   // ビルごとにつく割合、列ごとに明るさをばらつかせる
-    var col = vec3f(0.9, 0.95, 1.0);                         // 白い LED
-    if (b2 < 0.7) { col = vec3f(1.0, 0.82, 0.58); }         // 暖かい白（ホテル、住まい。7 割）
-    if (r2 > 0.93) { col = vec3f(1.0, 0.66, 0.34); }        // ところどころ電球色
+    let ct = nightHash(run + vec3f(31.0, 11.0, 19.0));
+    var col = mix(vec3f(0.84, 0.92, 1.0), vec3f(1.0, 0.95, 0.86), ct);                // オフィス（昼光色〜温白色）
+    if (b2 < 0.7) {
+      col = mix(vec3f(1.0, 0.68, 0.36), vec3f(1.0, 0.88, 0.66), ct);                  // 住まい・ホテル（電球色〜暖白）
+      if (paneH > 0.97) { col = vec3f(0.55, 0.72, 1.0) * 0.55; }                      // まれに青い画面光
+    }
+    col = mix(col, vec3f(1.0, 0.85, 0.64), lobby * 0.75);
     let fx = fract(gx);
     let fy = fract(gy);
-    // 窓上部の半下ろしブラインド／カーテンの遮光ムラ（近くだけ）
+    // 窓上部の半下ろしブラインド／左右カーテンの遮光ムラ（近くだけ）
     let blindH = mix(0.35, 0.88, nightHash(vec3f(fl, floor(e / 3.0), floor(nn / 3.0) + 73.0)));
-    let blind = mix(1.0 - 0.55 * smoothstep(blindH, blindH + 0.14, fy), 1.0, blur);
+    let curt = select(1.0, select(1.0, 0.35, abs(fx - 0.5) > 0.32), b2 < 0.7 && paneH < 0.45);
+    let blind = mix((1.0 - 0.55 * smoothstep(blindH, blindH + 0.14, fy)) * curt, 1.0, blur);
     let grid = mix(smoothstep(0.03, 0.08, fx) * smoothstep(0.03, 0.08, 1.0 - fx) * smoothstep(0.26, 0.32, fy)
                    * smoothstep(0.02, 0.06, 1.0 - fy), 0.55, blur) * blind;
     // 窓の奥の部屋（インテリアマッピング。Joost van Dongen, 2008 の考え方）。窓の奥に幅 4.5 m・高さ 1 階・奥行き 5 m の
@@ -1073,11 +1105,15 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let ty = select(-uy / vy, (3.8 - uy) / vy, vy > 0.0);
     let tz = 5.0 / vz;
     let tm = min(min(tx, ty), tz);
+    let txRoom = ux + vx * tm;
+    let strip = 0.72 + 0.55 * smoothstep(0.55, 0.9, abs(sin(txRoom * 2.1)));
     var face = 0.55;                                          // 横の壁
     if (tz <= tm) { face = 0.75; }                            // 奥の壁
-    else if (ty <= tm) { face = select(0.3, 1.25, vy > 0.0); }  // 天井（明るい）か床（暗い）
+    else if (ty <= tm) { face = select(0.28, 1.25 * strip, vy > 0.0); }  // 天井（ライン照明）か床（暗い）
     let room = face * (1.2 - 0.6 * clamp(tm * vz / 5.0, 0.0, 1.0));
-    win = col * on * wall * glass * grid * (0.5 + 0.9 * lum) * 1.2 * mix(room * 1.3, 2.5, blur);
+    let photoTex = mix(0.65 + 0.55 * lum, 0.5 + 0.9 * lum, blur);
+    let glassDet = pow(glass, mix(1.4, 1.0, blur));
+    win = col * on * paneMul * isMech * wall * glassDet * grid * photoTex * 1.2 * mix(room * 1.3, 2.5, blur);
   }
   // ---- マンションの外廊下: 各階の廊下の天井の照明が、横一列に途切れず連なる暖かい光の帯になる（上から見た日本の夜景で目立つ）。
   // 街の中の建物（30 m の区画）の 35% を外廊下のある建物とし、建物ごとに決めた 1 つの向き（東西南北）の壁だけに、
@@ -1095,18 +1131,20 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     }
   }
   // ---- 街明かりで照らされた建物: 街の空と地面からの弱い光で、明かりのない壁や屋根もうっすら見える（写真の色を反射の強さとして）
-  add += pow(photo, vec3f(2.2)) * vec3f(0.55, 0.68, 1.0) * 0.009 * mix(0.3, 1.0, city);   // 街の明かりに照らされた空気の淡い光（紺色寄り）
-  // 遠くの明かりのない面は暗く（上空から見た夜景では、明かりの間はほぼ黒）。1 画素が 0.3〜3 m で 15% まで落とす
+  let roofDark = mix(1.0, 0.62, smoothstep(0.65, 0.95, upness));
+  add += pow(photo, vec3f(2.2)) * vec3f(0.55, 0.68, 1.0) * 0.009 * mix(0.3, 1.0, city) * mix(1.0, 0.5, smoothstep(0.65, 0.95, upness));   // 街の明かりに照らされた空気の淡い光（紺色寄り）
+  // 遠くの明かりのない面は暗く（上空から見た夜景では、明かりの間はほぼ黒）。近景でも屋上や無灯火の壁が明るい灰色にならないよう引き締める
   // 塔のライトアップ（位置は地球の座標。f32 で 0.5 m 刻みだが、塔の大きさには足りる）
   let world = fr.camPos.xyz + rel;${LANDMARK_WGSL}
   // 遠くの明かりは弱く見える（かすみに加えて、1.5〜12 km で 80% まで）
-  // 全体の明るさ（明かりは 2 倍、明かりのない面は 13% まで）
+  // 全体の明るさ（明かりは 2 倍、明かりのない面は近景 0.34・遠景 0.12 まで、屋上はさらに暗く）
   // 明かりのない面は、紺色寄りの暗さに（GTA6 のプレイ映像の夜景は、影や壁が青みのある黒。色のない灰色だと、くすんで見えた）
   // 夕暮れは、明かりのない面の暗さと明かりを、明かりのつき具合（DUSK_K）で弱める
   let emissive = (add * mix(1.0, 0.8, smoothstep(1500.0, 12000.0, length(rel)))
                 + win * mix(1.0, 0.85, smoothstep(1500.0, 12000.0, length(rel)))) * ${NIGHT_GAIN} + towerGlow(rel) * ${NIGHT_GAIN};
-  return c * mix(vec3f(1.0), vec3f(0.5, 0.62, 0.95) * mix(1.0, 0.13, smoothstep(0.3, 3.0, fp)), ${f4(DUSK_K)}) * (1.0 - 0.7 * water)
-         + nightDesat(emissive) * ${f4(DUSK_K)};
+  let unlitDark = mix(0.34, 0.12, smoothstep(0.25, 3.0, fp)) * roofDark;
+  return c * mix(vec3f(1.0), vec3f(0.5, 0.62, 0.95) * unlitDark, ${f4(DUSK_K)}) * (1.0 - 0.7 * water)
+         + ${HDR_NIGHT ? 'emissive' : 'nightDesat(emissive)'} * ${f4(DUSK_K)};
 }`;
 // 季節の色（今のビューアの seasonTint を WGSL に）。色は線形の値で受け取って返す。pw は地球の座標での位置
 const SEASON_WGSL = season === undefined ? 'fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f { return lin; }' : /* wgsl */`
@@ -1422,6 +1460,7 @@ document.getElementById('globe').append(canvas);
 const ctx = canvas.getContext('webgpu');
 const format = navigator.gpu.getPreferredCanvasFormat();
 ctx.configure({ device, format, alphaMode: 'opaque' });
+const SCENE_FMT = HDR_NIGHT ? 'rgba16float' : format;
 
 const VF = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, FR = GPUShaderStage.FRAGMENT;
 const uniformEntry = { binding: 0, visibility: VF, buffer: { type: 'uniform', hasDynamicOffset: true } };
@@ -1582,7 +1621,7 @@ const overPipes = CN ? [true, false].map((ms, k) => device.createRenderPipeline(
 const cloudCompPipe = CN ? device.createRenderPipeline({
   layout: device.createPipelineLayout({ bindGroupLayouts: [cloudCompLayout, frameLayout] }),
   vertex: { module: globeModule, entryPoint: 'vsSky' },
-  fragment: { module: globeModule, entryPoint: 'fsCloudComp', targets: [{ format,
+  fragment: { module: globeModule, entryPoint: 'fsCloudComp', targets: [{ format: SCENE_FMT,
     blend: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } }] },
   primitive: { topology: 'triangle-list' } }) : null;
 // 雲の画像（縦横 1/3）。空の分（sky）と、地面や建物の手前の分（over）。どちらも 2 枚を交互に使い（前のコマの画像を
@@ -1645,7 +1684,7 @@ async function makePipes(samples) {
     layout: device.createPipelineLayout({ bindGroupLayouts: [groundLayout, frameLayout] }),
     vertex: { module: globeModule, entryPoint: 'vs', buffers: [{ arrayStride: 20, attributes: [
       { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x2' }] }] },
-    fragment: { module: globeModule, entryPoint: 'fs', targets: [{ format }] },
+    fragment: { module: globeModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' }, depthStencil: depth(true, 'greater', stencilOn(fb)), multisample: ms });
   const flyPL = device.createPipelineLayout({ bindGroupLayouts: [flyLayout, frameLayout] });
   const mesh = (uvFormat, entry) => device.createRenderPipelineAsync({
@@ -1653,19 +1692,19 @@ async function makePipes(samples) {
     vertex: { module: flyModule, entryPoint: 'vsMesh', buffers: [
       { arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'sint16x4' }] },
       { arrayStride: uvFormat === 'float32x2' ? 8 : 4, attributes: [{ shaderLocation: 1, offset: 0, format: uvFormat }] }] },
-    fragment: { module: flyModule, entryPoint: entry, targets: [{ format }] },
+    fragment: { module: flyModule, entryPoint: entry, targets: [{ format: SCENE_FMT }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' }, depthStencil: ZPRE ? depth(false, 'greater-equal') : depth(true, 'greater'),
     multisample: ms });
   // 建物の深さだけを先に描く（ZPRE）。重い画素の計算を、手前の建物に隠れる所でしないため
   const depthOnly = !ZPRE ? null : device.createRenderPipelineAsync({
     layout: flyPL,
     vertex: { module: flyModule, entryPoint: 'vsDepth', buffers: [{ arrayStride: 8, attributes: [{ shaderLocation: 0, offset: 0, format: 'sint16x4' }] }] },
-    fragment: { module: flyModule, entryPoint: 'fsDepth', targets: [{ format, writeMask: 0 }] },
+    fragment: { module: flyModule, entryPoint: 'fsDepth', targets: [{ format: SCENE_FMT, writeMask: 0 }] },
     primitive: { topology: 'triangle-list', cullMode: 'none' }, depthStencil: depth(true, 'greater'), multisample: ms });
   const [sky, ground, groundFb, meshU16, meshF32, yuvU16, yuvF32, splat, depthOnlyPipe] = await Promise.all([
     device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [CN ? cloudLayout : emptyLayout, frameLayout] }),
-      vertex: { module: globeModule, entryPoint: 'vsSky' }, fragment: { module: globeModule, entryPoint: 'fsSky', targets: [{ format }] },
+      vertex: { module: globeModule, entryPoint: 'vsSky' }, fragment: { module: globeModule, entryPoint: 'fsSky', targets: [{ format: SCENE_FMT }] },
       primitive: { topology: 'triangle-list' }, depthStencil: depth(false, 'equal'), multisample: ms }),
     globe(false), globe(true),
     mesh('unorm16x2', 'fsMesh'), mesh('float32x2', 'fsMesh'), mesh('unorm16x2', 'fsMeshYuv'), mesh('float32x2', 'fsMeshYuv'),
@@ -1686,7 +1725,7 @@ async function makePipes(samples) {
 const oitModule = device.createShaderModule({ code: OIT_WGSL });
 const [pipesMain, pipes1, oitPipe] = await Promise.all([makePipes(SAMPLES), SAMPLES === 1 ? null : makePipes(1),
   device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: oitModule, entryPoint: 'vs' },
-    fragment: { module: oitModule, entryPoint: 'fs', targets: [{ format, blend: {
+    fragment: { module: oitModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT, blend: {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
     primitive: { topology: 'triangle-list' } })]);
 const pipesOne = pipes1 || pipesMain;
@@ -3185,23 +3224,50 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 // 波だけが動いている間（カメラは止まっている）は、元の大きさのまま MSAA を使わず 1 倍で描く（止まった画面を MSAA 4 倍で
 // 描き続けると、東京タワーのまわりの夕方で 1 コマ 50 ms ほどかかり、GPU が休めなかった）。テクスチャは初めて使うときに作る
 let animTex = null;
-const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE) : null;
+const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE, HDR_NIGHT, ATMO.aces) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, format) : null;
+// ?bloom=0 のとき用の線形 HDR → トーンマップ＋sRGB 変換パイプライン
+const hdrTonePipe = HDR_NIGHT && !bloom ? (() => {
+  const m = device.createShaderModule({ code: /* wgsl */`
+@group(0) @binding(0) var samp: sampler;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  var o: V;
+  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
+  o.uv = vec2f(p.x, 1.0 - p.y);
+  return o;
+}
+@fragment fn fs(i: V) -> @location(0) vec4f {
+  var o = max(textureSample(tex, samp, i.uv).rgb, vec3f(0.0));
+  let oy = dot(o, vec3f(0.2126, 0.7152, 0.0722));
+  o = mix(o, vec3f(oy), smoothstep(2.5, 10.0, oy) * 0.45);
+  o = ${ATMO.aces ? 'clamp((o * (2.51 * o + 0.03)) / (o * (2.43 * o + 0.59) + 0.14), vec3f(0.0), vec3f(1.0))' : '1.0 - exp(-o)'};
+  var srgb = pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2));
+  let ny = dot(srgb, vec3f(0.2126, 0.7152, 0.0722));
+  let nk = 1.0 - smoothstep(0.02, 0.1, ny);
+  srgb = srgb * mix(vec3f(1.0), vec3f(0.8, 0.95, 1.3), nk) + vec3f(0.0, 0.006, 0.014) * nk;
+  return vec4f(srgb, 1.0);
+}` });
+  return device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs' },
+    fragment: { module: m, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
+})() : null;
 // 夜景の間接光（gpu-night-gi.js）。?gi=0 で使わない、?gi=1.5 などで強さ（既定 1）
 const NIGHT_GI = NIGHT && params.get('gi') !== '0' ? Math.max(num('gi', 1), 0) : 0;
-const nightGI = NIGHT_GI > 0 && typeof makeNightGI === 'function' ? makeNightGI(device, format) : null;
+const nightGI = NIGHT_GI > 0 && typeof makeNightGI === 'function' ? makeNightGI(device, SCENE_FMT, HDR_NIGHT) : null;
 // 夜の水面の映り込み（gpu-reflect.js）。?reflect=0 で使わない
 const reflectNight = NIGHT && params.get('reflect') !== '0'
-  ? makeReflect(device, format, WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'))) : null;
+  ? makeReflect(device, SCENE_FMT, WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann')), HDR_NIGHT) : null;
 const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
 // 映った明かり（明るい画素）の割合（?reflectLight=、0 で Fresnel のまま）
 const REFLECT_LIGHT = clamp(num('reflectLight', 0.6), 0, 1);
 // 夜景の 3D の霧と光のドーム（gpu-volfog.js）。?volfog=0 で使わない、?volfog=1.5 などで濃さ（既定 1）
 const VOL_FOG = NIGHT && params.get('volfog') !== '0' ? Math.max(num('volfog', 1), 0) : 0;
-const volFog = VOL_FOG > 0 && typeof makeVolFog === 'function' ? makeVolFog(device, format) : null;
+const volFog = VOL_FOG > 0 && typeof makeVolFog === 'function' ? makeVolFog(device, SCENE_FMT, HDR_NIGHT) : null;
 // 夜景の点の明かりのきらめき（gpu-light-sprites.js）。?sprites=0 で使わない、?sprites=1.5 などで強さ（既定 1）
 const LIGHT_SPRITES = NIGHT && params.get('sprites') !== '0' ? Math.max(num('sprites', 1), 0) : 0;
-const lightSprites = LIGHT_SPRITES > 0 && typeof makeLightSprites === 'function' ? makeLightSprites(device, format) : null;
+const lightSprites = LIGHT_SPRITES > 0 && typeof makeLightSprites === 'function' ? makeLightSprites(device, SCENE_FMT, HDR_NIGHT) : null;
 // 映り込みのパスに渡す値（frameData と同じ区切りの点と時刻）
 function reflectU(frame, w, h) {
   const grid = cam.pos.map(v => Math.round(v / 20000) * 20000);
@@ -3236,7 +3302,7 @@ function godraySun(vp) {
   const k = GODRAYS * (1 - ss(0, 1, out)) * ss(-3, 1, el / RAD);
   return k > 0 ? [x * 0.5 + 0.5, 0.5 - y * 0.5, k] : null;
 }
-if (SAMPLES > 1 && !bloom) pipeFor(format, 'fs');   // 引き伸ばすパイプラインは先に作っておく（動かし始めのコマが重くならないよう）
+if (SAMPLES > 1 && !bloom && !HDR_NIGHT) pipeFor(format, 'fs');   // 引き伸ばすパイプラインは先に作っておく（動かし始めのコマが重くならないよう）
 let oitMain = null;        // 木をためるテクスチャ（resize で作る）
 let lastCam = '', movedAt = -Infinity, stillTimer = 0;
 function resize() {
@@ -3249,10 +3315,10 @@ function resize() {
   if (fastTex) fastTex.destroy();
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
-  // にじみを足すときは、いったんこの画像に描いてから画面に重ねる
-  sceneTex = bloom || godrays || reflectNight || nightGI || volFog || lightSprites ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  // にじみ・HDR 変換などを足すときは、いったんこの画像に描いてから画面に重ねる
+  sceneTex = HDR_NIGHT || bloom || godrays || reflectNight || nightGI || volFog || lightSprites ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
-  msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+  msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
   depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   if (oitMain) oitMain.destroy();
   oitMain = oitTextures(W, H, SAMPLES);
@@ -3261,7 +3327,7 @@ function resize() {
 // 動かしている間のテクスチャ: 縮めた大きさの色（あとで画面に引き伸ばす）・奥行き・木をためるもの
 function fastTextures(w0, h0, scale = MOVE_SCALE) {
   const w = Math.max(1, Math.round(w0 * scale)), h = Math.max(1, Math.round(h0 * scale));
-  const color = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  const color = device.createTexture({ size: [w, h], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const depth = device.createTexture({ size: [w, h], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const oit = oitTextures(w, h, 1);
   return { w, h, color, depth, oit, destroy: () => { color.destroy(); depth.destroy(); oit.destroy(); } };
@@ -3388,7 +3454,7 @@ const query = timing && {
 // カーソルの下の点（建物も含める）: その 1 画素だけを 1 x 1 の的に描き直し（pickM で画面全体に広げる）、深度をバッファに
 // 写して、GPU を待たずに届いたら使う。depth32float-stencil8 でないと深度を写せないので、そのときは地形だけ
 const canPick = stencil32;
-const pickColor = device.createTexture({ size: [1, 1], format, usage: GPUTextureUsage.RENDER_ATTACHMENT });
+const pickColor = device.createTexture({ size: [1, 1], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT });
 const pickDepth = device.createTexture({ size: [1, 1], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | (canPick ? GPUTextureUsage.COPY_SRC : 0) });
 const pickBuf = device.createBuffer({ size: 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
 let pickReq = null, pickBusy = false;
@@ -3527,7 +3593,7 @@ function render() {
     if (lightSprites) base = lightSprites.apply(enc, base, f.depth, false, f.w, f.h, spriteU(frame, f.w, f.h), f.color);
     const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
     if (bloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-    else blit(enc, pipeFor(format, 'fs'), src.createView(), screen);
+    else blit(enc, HDR_NIGHT ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), screen);
   } else {
     const target = sceneTex ? sceneTex.createView() : screen;
     drawScene(enc, frame, { pipes: pipesMain, color: ms ? ms.createView() : target, resolve: ms ? target : undefined,
@@ -3546,7 +3612,7 @@ function render() {
         else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
       }
       if (bloom) bloom.apply(enc, src, screen, W, H, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-      else if (src) blit(enc, pipeFor(format, 'fs'), src.createView(), screen);
+      else if (src) blit(enc, HDR_NIGHT ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), screen);
     }
   }
   const picking = pickReq && !pickBusy && canPick;
@@ -3603,7 +3669,7 @@ async function shot(SW, SH) {
     device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
     const enc = device.createCommandEncoder();
     oit = oitTextures(SW, SH, 1);
-    if (bloom || godrays || reflectNight || nightGI || volFog || lightSprites) scene = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    if (HDR_NIGHT || bloom || godrays || reflectNight || nightGI || volFog || lightSprites) scene = device.createTexture({ size: [SW, SH], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const view = (scene || color).createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: depth.createView(), oit, ms: false, out: view, size: [SW, SH], depthTex: depth });
     if (scene) {
@@ -3618,7 +3684,7 @@ async function shot(SW, SH) {
         if (gchain && bloom) src = gchain.out;
       }
       if (bloom) chain = bloom.applyOnce(enc, src, color.createView(), SW, SH, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-      else if (!gchain) blit(enc, pipeFor(format, 'fs'), src.createView(), color.createView());
+      else if (!gchain) blit(enc, HDR_NIGHT ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), color.createView());
     }
     const bpr = Math.ceil(SW * 4 / 256) * 256;
     const buf = device.createBuffer({ size: bpr * SH, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });

@@ -49,7 +49,7 @@ const CLOUD_FRAME = (() => {
 // coverage: 雲の量（takram の coverage。0〜1、既定 0.3）。返すのは WGSL: fns（関数と、雲の画像のバインディング。
 // どのモジュールにも入れる）、sky（fsSky の中で、L に太陽まで足したあとに入れる文）、shadowCS（影の地図を作る
 // 計算シェーダー）、genCS（ノイズを作る計算シェーダー）
-function gpuCloudWGSL(coverage) {
+function gpuCloudWGSL(coverage, hdr = false) {
   const v3 = a => `vec3f(${a.map(x => x.toFixed(6)).join(', ')})`;
   const fns = /* wgsl */`
 // ---------------------------------------------------------------- 決まった値（takram の既定。長さは km）
@@ -259,13 +259,16 @@ fn clLightAt(p: vec3f) -> ClLight {
   let up = normalize(p);
   let mus = dot(up, sun);
   let lit = smoothstep(-0.02, 0.05, mus);
+  // 大気の表は太陽の高さ -11.5° より下がらないので、深夜は空の光を弱めて茶色くならないようにする
+  let nightSkyK = mix(0.22, 1.0, smoothstep(-0.22, -0.04, mus));
+  let nightSkyAmb = vec3f(0.004, 0.007, 0.016) * (1.0 - nightSkyK);
   var l: ClLight;
   l.sunMin = SOLAR * transToTop(BOTTOM + CL_MIN_H, mus) * lit;
   l.sunMax = SOLAR * transToTop(BOTTOM + CL_MAX_H, mus) * lit;
-  l.skyMin = skyRadiance(up * (BOTTOM + CL_MIN_H), up, sun).l * PI;
-  l.skyMax = skyRadiance(up * (BOTTOM + CL_MAX_H), up, sun).l * PI;
+  l.skyMin = skyRadiance(up * (BOTTOM + CL_MIN_H), up, sun).l * PI * nightSkyK + nightSkyAmb;
+  l.skyMax = skyRadiance(up * (BOTTOM + CL_MAX_H), up, sun).l * PI * nightSkyK + nightSkyAmb;
   l.sunG = SOLAR * transToTop(BOTTOM, mus) * max(mus, 0.0) * lit;
-  l.skyG = skyRadiance(up * (BOTTOM + 0.01), up, sun).l * PI;
+  l.skyG = skyRadiance(up * (BOTTOM + 0.01), up, sun).l * PI * nightSkyK + nightSkyAmb;
   return l;
 }
 fn clMarch(o: vec3f, v: vec3f, nf: vec2f, cosT: f32, jitter: f32, startTexels: f32, lt: ClLight,
@@ -314,9 +317,11 @@ fn clMarch(o: vec3f, v: vec3f, nf: vec2f, cosT: f32, jitter: f32, startTexels: f
         let gi = lt.skyG + (1.0 - CL_COVERAGE) * lt.sunG;
         radiance += 0.3 / PI * gi * exp(-odG) / (4.0 * PI);
       }
-      // 夜の街明かり（fr.sunP.y がカメラのまわりの夜の明るさ、z が強さ。昼は 0）: 雲の底ほど、下から暖かい色で照らす
-      // （都会の夜空の、街明かりで赤茶から橙にぼんやり光る雲）
-      radiance += vec3f(1.0, 0.62, 0.35) * (fr.sunP.y * fr.sunP.z) * (1.0 - a) * (1.0 - a);
+      // 夜の街明かり（fr.sunP.y がカメラのまわりの夜の明るさ、z が強さ。昼は 0）: 街の近くの雲底だけを
+      // 彩度の低い灰〜淡い暖灰でうっすら照らし、郊外や遠くの雲は暗いシルエットにする
+      let cityFade = exp(-(nf.x + rd) * 0.022);
+      let cityK = fr.sunP.y * (0.4 + 0.6 * fr.sunP.y) * fr.sunP.z;
+      radiance += vec3f(0.42, 0.38, 0.36) * cityK * cityFade * (1.0 - a) * (1.0 - a);
       // 空の光（上ほど多い、大まかな近似）
       radiance += skyI / (4.0 * PI) * dot(w.hf * 0.5 + 0.5, m.weight);
       radiance *= m.scattering;
@@ -390,11 +395,12 @@ fn cloudMarch(v: vec3f, ndc: vec2f, pix: vec2f, tMax: f32, frame: f32, sky: bool
       gCloudD = fd;
     }
   }
+  let nightCamK = mix(0.22, 1.0, smoothstep(-0.22, -0.04, dot(normalize(cam), sun)));
   if (!sky) {
     // 地面や建物の手前の雲（霧と光芒は、地面のほうでかすみの表にかけてある）
     if (fd < 0.0) { return vec4f(0.0); }
     let air = skyToPoint(cam, cam + v * fd, sun);
-    return vec4f(c.rgb * air.t + air.l * c.a, c.a);
+    return vec4f(c.rgb * air.t + air.l * nightCamK * c.a, c.a);
   }
   // 光芒: 視線の上の、雲の影に入った長さ（影の層の上の球まで。雲に当たったら、隠れる割合に応じてそこまで）
   var sr = clShadowRay(cam, v, tg);
@@ -407,14 +413,15 @@ fn cloudMarch(v: vec3f, ndc: vec2f, pix: vec2f, tMax: f32, frame: f32, sky: bool
   if (sr.x >= 0.0 && sr.y > sr.x) { sl = clShadowLength(cam + v * sr.x, v, sr.y - sr.x, jitter); }
   if (fd >= 0.0) {
     let air = skyToPointSL(cam, cam + v * fd, sun, sl);
-    c = vec4f(c.rgb * air.t + air.l * c.a, c.a);
+    c = vec4f(c.rgb * air.t + air.l * nightCamK * c.a, c.a);
   }
   // 霧
   // 霧の光は、その向きの晴れた空より暗くしない。霧の光は地面での太陽と空の光から求めるのでベージュがかった灰色で、
   // 地平線をかすめる視線では霧が 7 割ほどかかり、地平線の空がその色の帯になった（遠くの山の上に、雲の底のような
   // 茶色い帯）。まわりの空の光を散らす霧は、後ろの空より暗くはならない
   var hzc = clHaze(cam, v, hz, cosT, sl);
-  hzc = vec4f(max(hzc.rgb, skyRadiance(cam, v, sun).l), hzc.a);
+  let skyR = skyRadiance(cam, v, sun).l * nightCamK;
+  hzc = vec4f(max(hzc.rgb * nightCamK, skyR), hzc.a);
   c = vec4f(mix(c.rgb, hzc.rgb, hzc.a), c.a * (1.0 - hzc.a) + hzc.a);
   // 雲の向こうの空にも光芒（空の光を、影に入った分だけ減らす。空に重ねるときの隠れる割合に入れる）
   if (sl > 0.0) {
@@ -629,8 +636,8 @@ fn overPix(i: SkyV, dim: vec2i) -> vec2i {
   let cl = cloudClean(overTex, cuv);
   if (cl.a < 0.003) { discard; }
   let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);
-  let col = pow(tone(cl.rgb / cl.a * bal * fr.balance.w), vec3f(1.0 / 2.2));
-  return vec4f(col * cl.a, cl.a);
+  ${hdr ? 'return vec4f(max(cl.rgb * bal * fr.balance.w, vec3f(0.0)), cl.a);' : `let col = pow(tone(cl.rgb / cl.a * bal * fr.balance.w), vec3f(1.0 / 2.2));
+  return vec4f(col * cl.a, cl.a);`}
 }
 `;
   const sky = /* wgsl */`

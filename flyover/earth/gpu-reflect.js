@@ -5,7 +5,7 @@
 // 対岸のビルの窓、橋の明かり、塔のライトアップなど、画面に描かれているものがそのまま映る。波で映る向きが画素ごとに
 // 揺れるので、明かりは縦に伸びてちぎれた光の帯になる。画面の外や、見つからない所は映さない（夜空はほぼ黒）
 'use strict';
-function makeReflect(device, format, wavesWGSL) {
+function makeReflect(device, format, wavesWGSL, hdr = false) {
   const STEPS = 40;
   const code = /* wgsl */`
 // vp・ivp: カメラを原点にした位置と画面の行列とその逆。nup: カメラの真上の向きと w に波の時刻 [秒]。
@@ -101,26 +101,32 @@ fn hash2(q: vec2f) -> f32 {
         if (s4.a > 0.99) {
           // 画面の縁に近いほど弱める（急に切れないよう）
           let edge = smoothstep(0.0, 0.12, 1.0 - max(abs(n2.x), abs(n2.y)));
-          hit = pow(s4.rgb, vec3f(2.2)) * edge;
+          ${hdr ? `hit = max(s4.rgb, vec3f(0.0)) * edge;
           found = 1.0;
-          lit = smoothstep(0.3, 0.5, max(s4.r, max(s4.g, s4.b)));
+          lit = smoothstep(0.6, 1.8, max(s4.r, max(s4.g, s4.b)));` : `hit = pow(s4.rgb, vec3f(2.2)) * edge;
+          found = 1.0;
+          lit = smoothstep(0.3, 0.5, max(s4.r, max(s4.g, s4.b)));`}
         }
         break;
       }
     }
     t *= 1.2;
   }
-  let base = pow(c4.rgb, vec3f(2.2));
+  let base = ${hdr ? 'max(c4.rgb, vec3f(0.0))' : 'pow(c4.rgb, vec3f(2.2))'};
   // 空も通らずに横から画面の外へ出たら（画面の左右の端の近く）、同じ列のいちばん上が空ならその色（前は映るものがなく、
   // 端に暗い縦の帯ができた）
   if (found < 0.5 && skyW < 0.5) {
     let top = vec2i(px.x, 0);
     if (depthAt(top) <= 0.0) { sky = textureLoad(src, top, 0).rgb; skyW = 1.0; }
   }
-  let refl = select(pow(sky, vec3f(2.2)) * skyW, hit, found > 0.5);
+  ${hdr ? `let refl = select(max(sky, vec3f(0.0)) * skyW, hit, found > 0.5);
+  let Feff = max(F, 0.03);
+  let Fl = mix(Feff, max(Feff, p.misc.z * 0.35), lit);
+  let outc = base + min(refl * Fl, vec3f(8.0)) * water * p.misc.y;
+  return vec4f(outc, 1.0);` : `let refl = select(pow(sky, vec3f(2.2)) * skyW, hit, found > 0.5);
   let Fl = mix(F, max(F, p.misc.z), lit);
   let outc = base + refl * Fl * water * p.misc.y;
-  return vec4f(pow(outc, vec3f(1.0 / 2.2)), 1.0);
+  return vec4f(pow(outc, vec3f(1.0 / 2.2)), 1.0);`}
 }`;
   const pipes = {};
   const forMs = ms => {
