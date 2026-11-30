@@ -482,6 +482,31 @@ def test_client_tile_cached_and_r3d_single_flight(tmp_path):
         res2 = list(pool.map(lambda _: c.r3d_tile_cached(region, 10, 20, 17, 0), range(8)))
     assert res1 == [b"C3M-DATA"] * 8 and len(c3m_calls) == 1
     assert res2 == [b"R3D-DATA"] * 8 and len(r3d_calls) == 1
+    assert c._tile_locks == {}          # 取り終えた鍵は残らない
+
+
+def test_client_style_tile_single_flight(tmp_path):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+
+    c = object.__new__(cl.Client)
+    c.cache_dir = str(tmp_path)
+    c._tile_locks, c._tile_locks_lock = {}, threading.Lock()
+    c.manifest = SimpleNamespace(versions={17: 32}, styles={17: "https://example.invalid/dtm"})
+    calls = []
+
+    def fake_get(url, lane="bulk"):
+        calls.append(url)
+        time.sleep(0.05)
+        return SimpleNamespace(status_code=200, content=b"PNG", raise_for_status=lambda: None)
+
+    c._get = fake_get
+    with ThreadPoolExecutor(8) as pool:
+        res = list(pool.map(lambda _: c._style_tile(17, 1804, 807, 11, "png"), range(8)))
+    assert res == [b"PNG"] * 8 and len(calls) == 1
+    assert c._tile_locks == {}
 
 
 def test_client_r3d_heights_prefetches_neighbor_indices(tmp_path):

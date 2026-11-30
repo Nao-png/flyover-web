@@ -24,6 +24,7 @@ iOS 27 の新しい Flyover（style 98、R3D）は、iOS 27 として要求し�
 """
 import asyncio
 import base64
+import contextlib
 import hashlib
 import math
 import os
@@ -176,7 +177,7 @@ class Net:
         self.slots = [asyncio.Semaphore(self.STREAMS) for _ in self.http]
         self.errors = (httpx.TransportError,)
         self.active = {"bulk": 0, "ground": 0}     # lane ごとの要求の数（出し直しは数えない）
-        self._ground_ready = None                  # ground レーン待機用の Event（loop 内で遅延生成）
+        self._ground_ready = None                  # ground の要求を待たせたときに起こす合図（イベントループの中で初めて作る）
         # 取り方の設定（earth.py の /api/netconfig で変えられる。比べる用）: hedge: もう 1 本出すまで [秒]、hedge_below:
         # 出ている要求がこれより少ないときだけ、遅れたものをもう 1 本出す（0 なら数を見ない）、limit: 全部の接続で同時に
         # 出す要求の上限（0 なら STREAMS x 接続の数まで）
@@ -185,7 +186,8 @@ class Net:
         self.reset_stats()
 
     def warm(self, url):
-        """起動時に全 HTTP/2 接続へ軽量 HEAD を送り、TCP/TLS/ALPN を事前確立しておく。"""
+        """全部の接続に HEAD を 1 つずつ送り、接続（TCP と TLS）を前もって作っておく（最初のタイルが 1 往復早くなる）。
+        失敗しても何もしない。数（stats）にも入れない。"""
         async def _probe(client):
             try:
                 await asyncio.wait_for(client.request("HEAD", url), 5.0)
@@ -302,6 +304,7 @@ class Net:
         if self._ground_ready is None:
             self._ground_ready = asyncio.Event()
             self._ground_ready.set()
+        # ground は、bulk も ground も混んでいる間は待つ（前は 50 ms ごとに見に行った。今は要求が終わって空いたら起こす）
         if lane == "ground":
             while self.active["bulk"] >= self.BUSY and self.active["ground"] >= self.GROUND_BUSY:
                 self._ground_ready.clear()
@@ -376,9 +379,9 @@ class Client:
         self._r3d = None                        # (URL, 版)。r3d_source が初めて呼ばれたときに決める
         self._r3d_index = None                  # 目録の (URL, 版)
         self._indexes, self._index_lock, self._index_locks = {}, threading.Lock(), {}   # 読んだ目録（新しく使った順）
-        self._tile_locks, self._tile_locks_lock = {}, threading.Lock()                  # タイル単位の Single-Flight 鍵
-        self._prefetching = set()                                                       # 先読み中の目録キー
-        self._prefetch_pool = None                                                      # 目録先読み用の少数スレッド
+        self._tile_locks, self._tile_locks_lock = {}, threading.Lock()                  # 取りに行っている最中のタイルの鍵（_tile_lock）
+        self._prefetching = set()                                                       # 先読みしている最中の目録
+        self._prefetch_pool = None                                                      # 目録を先読みするスレッド（2 本）
         self._by_tile = {}
         for r in self.regions:
             m = re.fullmatch(r"Reg_z9_(\d+)_(\d+)", r["name"] or "")
@@ -454,13 +457,23 @@ class Client:
         r.raise_for_status()
         return r.content or None
 
+    @contextlib.contextmanager
     def _tile_lock(self, key):
+        """同じタイルを同時に取りに行かないための鍵（with で使う）。後から来たほうは待ち、鍵を取ったら保存したファイルを
+        読む。鍵は取り終えたら捨てる（取ったタイルの数だけ残り続けないよう）"""
         with self._tile_locks_lock:
-            return self._tile_locks.setdefault(key, threading.Lock())
+            lock = self._tile_locks.setdefault(key, threading.Lock())
+        with lock:
+            try:
+                yield
+            finally:
+                with self._tile_locks_lock:
+                    if self._tile_locks.get(key) is lock:
+                        del self._tile_locks[key]
 
     def tile_cached(self, region, x, y, z, h):
         """tile と同じだが、cache/c3m/<region>_<版>/ に保存し、次からはそれを使う。
-        データのないタイルは .empty を置いて覚えておく。同じタイルの同時取得は 1 本にまとめる（Single-Flight）。"""
+        データのないタイルは .empty を置いて覚えておく。同じタイルを同時に頼まれたら 1 回だけ取る。"""
         d = os.path.join(self.cache_dir, "c3m", f"{region['region']}_{region['version']}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.c3m")
         if os.path.exists(path):
@@ -514,7 +527,7 @@ class Client:
         return index.heights.get((z, x, y), []) if index else []
 
     def _prefetch_neighbors(self, iz, ix, iy):
-        """初めて読んだ目録の東西南北 4 隣接目録をバックグラウンドで先読みし、移動時の 1 RTT 待ちを減らす。"""
+        """初めて読んだ目録の東西南北の 4 枚を、別のスレッドで先に読んでおく（カメラを動かしたときに目録を待たない）。"""
         lim = (1 << iz) - 1
         nbrs = [(iz, nx, ny) for nx, ny in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1))
                 if 0 <= nx <= lim and 0 <= ny <= lim]
@@ -581,7 +594,7 @@ class Client:
 
     def r3d_tile_cached(self, region, x, y, z, h):
         """r3d_tile と同じだが、cache/r3d/<region>_<style 98 の版>/ に保存し、次からはそれを使う。
-        同じタイルの同時取得は 1 本にまとめる（Single-Flight）。"""
+        同じタイルを同時に頼まれたら 1 回だけ取る。"""
         url, v = self.r3d_source()
         d = os.path.join(self.cache_dir, "r3d", f"{region['region']}_{v}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.r3d")
@@ -602,21 +615,25 @@ class Client:
             return b
 
     def _style_tile(self, style, x, y, z, ext):
-        """衛星画像や地形のタイル（cache/<style>/ に保存する）。データのないものは None。"""
+        """衛星画像や地形のタイル（cache/<style>/ に保存する）。データのないものは None。同じタイルを同時に頼まれたら
+        1 回だけ取る（前は同じ地形のタイルを 2 つのスレッドが取り、Windows では保存の置き換えがぶつかって失敗した）。"""
         v = self.manifest.versions.get(style, 0)
         path = os.path.join(self.cache_dir, f"style{style}", str(v), str(z), f"{x}_{y}.{ext}")
         if os.path.exists(path):
             return open(path, "rb").read() or None
-        url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
-        r = self._get(url, lane="ground")
-        if r.status_code == 404:
-            b = b""
-        else:
-            r.raise_for_status()
-            b = r.content
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _write(path, b)
-        return b or None
+        with self._tile_lock((style, v, z, x, y)):
+            if os.path.exists(path):
+                return open(path, "rb").read() or None
+            url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
+            r = self._get(url, lane="ground")
+            if r.status_code == 404:
+                b = b""
+            else:
+                r.raise_for_status()
+                b = r.content
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _write(path, b)
+            return b or None
 
     def satellite(self, x, y, z):
         """衛星画像のタイル（JPEG）。"""
