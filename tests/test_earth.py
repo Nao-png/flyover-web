@@ -389,3 +389,130 @@ def test_net_holds_ground_requests_while_many_tiles_load(monkeypatch):
     # こともあるが、3 本とも先に全部届くことはない）
     first_tile = order.index("tile0")
     assert sum(u.startswith("sat") for u in order[:first_tile]) < 3
+
+
+def test_net_warm_opens_all_connections():
+    import asyncio
+
+    seen = []
+
+    class Http:
+        def __init__(self, idx, fail=False):
+            self.idx, self.fail = idx, fail
+
+        async def request(self, method, url):
+            seen.append((self.idx, method, url))
+            await asyncio.sleep(0.01)
+            if self.fail:
+                raise RuntimeError("boom")
+            return "ok"
+
+    net = cl.Net(Http(0))
+    net.http = [Http(0), Http(1, fail=True), Http(2)]
+    fut = net.warm("https://example.invalid/c3m")
+    fut.result(timeout=5)
+    assert sorted(seen) == [
+        (0, "HEAD", "https://example.invalid/c3m"),
+        (1, "HEAD", "https://example.invalid/c3m"),
+        (2, "HEAD", "https://example.invalid/c3m"),
+    ]
+    assert net.stats["get"] == 0 and net.stats["sent"] == 0
+
+
+def test_net_ground_lane_wakes_immediately_on_event(monkeypatch):
+    import asyncio
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setattr(cl.Net, "BUSY", 1)
+    monkeypatch.setattr(cl.Net, "GROUND_BUSY", 0)
+    released_at = {}
+    started_ground = {}
+
+    class Http:
+        async def request(self, method, url):
+            if url == "bulk":
+                await asyncio.sleep(0.06)
+                released_at["t"] = time.perf_counter()
+                return "bulk"
+            started_ground["t"] = time.perf_counter()
+            return "ground"
+
+    net = cl.Net(Http())
+    with ThreadPoolExecutor(2) as pool:
+        f_bulk = pool.submit(net.get, lambda: "bulk", "GET", "bulk")
+        time.sleep(0.02)
+        f_ground = pool.submit(net.get, lambda: "ground", "GET", "ground")
+        assert f_bulk.result() == "bulk"
+        assert f_ground.result() == "ground"
+    # 50 ms ポーリングではなく Event で即時起床する（遅延は数 ms 以内）
+    assert started_ground["t"] - released_at["t"] < 0.03
+
+
+def test_client_tile_cached_and_r3d_single_flight(tmp_path):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    c = object.__new__(cl.Client)
+    c.cache_dir = str(tmp_path)
+    c.nocache = False
+    c._tile_locks, c._tile_locks_lock = {}, threading.Lock()
+    c._r3d = ("https://example.invalid/r3d", 7)
+
+    c3m_calls = []
+    r3d_calls = []
+
+    def fake_tile(region, x, y, z, h):
+        c3m_calls.append((x, y, z, h))
+        time.sleep(0.05)
+        return b"C3M-DATA"
+
+    def fake_r3d(region, x, y, z, h):
+        r3d_calls.append((x, y, z, h))
+        time.sleep(0.05)
+        return b"R3D-DATA"
+
+    c.tile = fake_tile
+    c.r3d_tile = fake_r3d
+    region = {"region": 1, "version": 2}
+
+    with ThreadPoolExecutor(8) as pool:
+        res1 = list(pool.map(lambda _: c.tile_cached(region, 10, 20, 17, 0), range(8)))
+        res2 = list(pool.map(lambda _: c.r3d_tile_cached(region, 10, 20, 17, 0), range(8)))
+    assert res1 == [b"C3M-DATA"] * 8 and len(c3m_calls) == 1
+    assert res2 == [b"R3D-DATA"] * 8 and len(r3d_calls) == 1
+
+
+def test_client_r3d_heights_prefetches_neighbor_indices(tmp_path):
+    import threading
+    import time
+
+    c = object.__new__(cl.Client)
+    c.cache_dir = str(tmp_path)
+    c._r3d = ("https://example.invalid/r3d", 7)
+    c._r3d_index = ("https://example.invalid/idx", 3)
+    c._indexes, c._index_lock, c._index_locks = {}, threading.Lock(), {}
+    c._prefetching = set()
+    c._prefetch_pool = None
+
+    loaded = []
+    done_ev = threading.Event()
+
+    class DummyIdx:
+        def __init__(self, key):
+            self.heights = {(17, 160, 320): [0, 1]} if key == (13, 10, 20) else {}
+
+    def fake_load(iz, ix, iy):
+        loaded.append((iz, ix, iy))
+        if len(loaded) >= 5:
+            done_ev.set()
+        return DummyIdx((iz, ix, iy))
+
+    c._load_index = fake_load
+    assert c.r3d_heights(160, 320, 17) == [0, 1]
+    assert done_ev.wait(timeout=3.0)
+    if c._prefetch_pool is not None:
+        c._prefetch_pool.shutdown(wait=True)
+    assert set(loaded) == {(13, 10, 20), (13, 9, 20), (13, 11, 20), (13, 10, 19), (13, 10, 21)}
+    assert len(loaded) == 5
