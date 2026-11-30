@@ -286,7 +286,7 @@ const ATMO_BASE_WGSL = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, H
   + `const NIGHT_HAZE = ${v3w(NIGHT ? NIGHT_HAZE_RGB : [0, 0, 0])};
 // 街明かりで照らされたかすみの光: カメラのまわりの夜の明るさ（fr.sunP.y。0 が海や山、1 が大きな街の真ん中。cityGlow）で
 // 0.3〜1.7 倍（街の真ん中ほど地平線とかすみが暖かく明るく、海や山の方は暗い）
-fn nightHaze() -> vec3f { return NIGHT_HAZE * (0.3 + 1.4 * fr.sunP.y); }
+fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.55 * fr.sunP.y) * (0.3 + 1.4 * fr.sunP.y); }
 // 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。
 // 写真の色 c（sRGB）の日なた（lit）の所だけ暗くする（雲の影では空の光だけになり、線形で 3 割ほど）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
@@ -760,6 +760,11 @@ fn neonColorSoft(k: f32) -> vec3f {
 }
 // c: 夜の光で描き直した色（線形）、photo: 写真の色（sRGB）、rel: カメラからの位置、hg: タイルの地面からの高さ [m]。
 // road・hasRoad: 道路の画像（roadAt）。線形の値で返す
+// 強い光源の芯だけを白へ寄せる（ハイライト脱彩）。周囲のブルームに彩度を残しつつ実写カメラらしい白飛びにする
+fn nightDesat(c: vec3f) -> vec3f {
+  let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
+  return mix(c, vec3f(y), smoothstep(1.2, 4.5, y) * 0.65);
+}
 fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, road: vec4f, area: vec4f, local: vec3f, hasRoad: bool) -> vec3f {
   // 位置は 20 km ごとの区切りの点から測り、その点の東・北・上に分ける（区切りの中では、地球の丸みで傾くのは 0.2° まで）
   let up = fr.nup.xyz;
@@ -877,10 +882,12 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
       let hk = nightHash(vec3f(k, sideS, floor(dot(p, rightW) / 200.0)));
       let lcol = select(vec3f(0.9, 0.93, 1.0), vec3f(1.0, 0.55, 0.2), hk < mix(0.45, 0.6, major));
       let pool = exp(-(ds * ds + dl * dl * 0.6) / 40.0);
-      rowL = lcol * (lamp * 2.2 + pool * 0.14) * onSide;
+      let roadF = 1.0 + 1.2 * pow(1.0 - max(dot(-normalize(rel), n), 0.0), 3.0);
+      rowL = lcol * (lamp * 2.2 + pool * 0.14 * roadF) * onSide;
     }
+    let roadGlowF = 1.0 + 0.8 * pow(1.0 - max(dot(-normalize(rel), n), 0.0), 3.0);
     add += (sparkles(vec2f(e, nn), jxS, jyS, mix(70.0, 50.0, major), mix(0.18, 0.3, major) * (1.0 + 0.8 * shop), true, mix(0.45, 0.6, major)) * (1.0 - 0.75 * rowK)
-            + glow + rowL * rowK) * streetK * bright;
+            + glow * roadGlowF + rowL * rowK) * streetK * bright;
     // 高速道路・国道（いちばん明るい道路）には車の光。道路の向きの画像があれば、横切る位置の右の側は θ の向き、左の側は
     // 逆向きに流れる（車が左側を走る国は画像で左右を逆にしてある）。なければ、ぼかした道路の画像の傾き（道路の真ん中に
     // 向かう）に直角（真ん中の両側で傾きが逆なので、左右で逆向き）。カメラから遠ざかる車は赤い尾灯、近づく車は白い前照灯
@@ -905,6 +912,23 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
         let q = vec2f(dot(p, cx), dot(p, ax) - sgn * 14.0 * fr.ngrid.w);   // 時速 50 km ほど
         let away = dot(ax * sgn, rel) > 0.0;
         add += sparkles(q, vec2f(dot(dpx, cx), dot(dpx, ax)), vec2f(dot(dpy, cx), dot(dpy, ax)), 50.0, 0.5, true, select(-2.0, -3.0, away)) * cars;
+        // 近〜中景: 進行方向前方のヘッドライト路面照射帯と後方の赤い尾灯照り返し
+        let beamK = (1.0 - smoothstep(1.5, 5.0, fp)) * cars;
+        if (beamK > 0.0) {
+          let cellS = 26.0;
+          let cid = floor(vec2f(q.x / 3.5, q.y / cellS));
+          let ch0 = nightHash(vec3f(cid, 127.0));
+          if (ch0 < 0.38) {
+            let cy = (cid.y + 0.2 + 0.6 * nightHash(vec3f(cid, 131.0))) * cellS;
+            let cx0 = (cid.x + 0.5) * 3.5;
+            let dy = (q.y - cy) * sgn;   // 正が車の進行方向前方
+            let dx = q.x - cx0;
+            let headPool = exp(-(dx * dx) / 3.2 - max(dy - 5.5, 0.0) * max(dy - 5.5, 0.0) / 48.0) * smoothstep(-0.5, 2.5, dy) * (1.0 - smoothstep(14.0, 22.0, dy));
+            let tailPool = exp(-(dx * dx) / 2.6 - (dy + 2.2) * (dy + 2.2) / 10.0) * smoothstep(0.5, -1.0, dy);
+            let carF = 1.0 + 1.0 * pow(1.0 - max(dot(-normalize(rel), n), 0.0), 3.0);
+            add += (vec3f(1.0, 0.94, 0.82) * headPool * 0.22 + vec3f(1.0, 0.12, 0.05) * tailPool * 0.14) * beamK * carF;
+          }
+        }
       }
     }
   }  // 港の埠頭・工場の構内・空港のエプロン（道路の画像の青）: 高い柱の投光器（ナトリウム灯の橙が多い）。地面の高さの平らな所を
@@ -1019,7 +1043,9 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let fine = nightHash(vec3f(fl, floor(e / 1.6), floor(nn / 1.6)));
     // 遠くで窓の格子がならされる（blur）と、壁が一様な灰色に見えるので、つく割合を 3 分の 1 ほどに減らして明るさを 2.5 倍にし、
     // 窓の明かりが点々と見えるようにする（光の量はほぼ同じ）
-    let frac = clamp(${WINDOWS_ON.toFixed(3)} * (0.2 + 1.7 * b1 * b1), 0.0, 0.95) * mix(1.0, 0.35, blur) * mix(0.3, 1.15, city)
+    // オフィスビル（b2 >= 0.7）はフロア単位の点灯傾向を混ぜ、残業フロアの横帯点灯を再現
+    let flBias = select(mix(0.35, 1.85, nightHash(vec3f(bld.x, bld.y, fl + 41.0))), 1.0, b2 < 0.7);
+    let frac = clamp(${WINDOWS_ON.toFixed(3)} * (0.2 + 1.7 * b1 * b1) * flBias, 0.0, 0.95) * mix(1.0, 0.35, blur) * mix(0.3, 1.15, city)
                * select(${f4(NIGHT_T.office)}, ${f4(NIGHT_T.home)}, b2 < 0.7);   // 時刻: オフィス（白い LED）と住まい（暖かい白）
     let on = select(0.012, (0.35 + 1.3 * r2 * r2) * (0.75 + 0.5 * fine), r < frac);   // ビルごとにつく割合、列ごとに明るさをばらつかせる
     var col = vec3f(0.9, 0.95, 1.0);                         // 白い LED
@@ -1027,8 +1053,11 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     if (r2 > 0.93) { col = vec3f(1.0, 0.66, 0.34); }        // ところどころ電球色
     let fx = fract(gx);
     let fy = fract(gy);
+    // 窓上部の半下ろしブラインド／カーテンの遮光ムラ（近くだけ）
+    let blindH = mix(0.35, 0.88, nightHash(vec3f(fl, floor(e / 3.0), floor(nn / 3.0) + 73.0)));
+    let blind = mix(1.0 - 0.55 * smoothstep(blindH, blindH + 0.14, fy), 1.0, blur);
     let grid = mix(smoothstep(0.03, 0.08, fx) * smoothstep(0.03, 0.08, 1.0 - fx) * smoothstep(0.26, 0.32, fy)
-                   * smoothstep(0.02, 0.06, 1.0 - fy), 0.55, blur);
+                   * smoothstep(0.02, 0.06, 1.0 - fy), 0.55, blur) * blind;
     // 窓の奥の部屋（インテリアマッピング。Joost van Dongen, 2008 の考え方）。窓の奥に幅 4.5 m・高さ 1 階・奥行き 5 m の
     // 箱の部屋が並んでいるとして、視線が天井・床・横の壁・奥の壁のどれに当たるかで明るさを変える（照明のある天井が明るく、
     // 床は暗く、奥ほど暗い）。近くだけ（遠くで窓の格子がならされる所では平らな明かり）
@@ -1048,7 +1077,9 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     if (tz <= tm) { face = 0.75; }                            // 奥の壁
     else if (ty <= tm) { face = select(0.3, 1.25, vy > 0.0); }  // 天井（明るい）か床（暗い）
     let room = face * (1.2 - 0.6 * clamp(tm * vz / 5.0, 0.0, 1.0));
-    win = col * on * wall * glass * grid * (0.5 + 0.9 * lum) * 1.2 * mix(room * 1.3, 2.5, blur);
+    let glassF = pow(1.0 - max(dot(-v, n), 0.0), 4.0);
+    let glassRefl = mix(vec3f(0.018, 0.028, 0.055), vec3f(0.055, 0.042, 0.03), 0.5 * city) * glassF * wall * glass;
+    win += col * on * wall * glass * grid * (0.5 + 0.9 * lum) * 1.2 * mix(room * 1.3, 2.5, blur) + glassRefl;
   }
   // ---- マンションの外廊下: 各階の廊下の天井の照明が、横一列に途切れず連なる暖かい光の帯になる（上から見た日本の夜景で目立つ）。
   // 街の中の建物（30 m の区画）の 35% を外廊下のある建物とし、建物ごとに決めた 1 つの向き（東西南北）の壁だけに、
@@ -1074,9 +1105,10 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
   // 全体の明るさ（明かりは 2 倍、明かりのない面は 13% まで）
   // 明かりのない面は、紺色寄りの暗さに（GTA6 のプレイ映像の夜景は、影や壁が青みのある黒。色のない灰色だと、くすんで見えた）
   // 夕暮れは、明かりのない面の暗さと明かりを、明かりのつき具合（DUSK_K）で弱める
+  let emissive = (add * mix(1.0, 0.8, smoothstep(1500.0, 12000.0, length(rel)))
+                + win * mix(1.0, 0.85, smoothstep(1500.0, 12000.0, length(rel)))) * ${NIGHT_GAIN} + towerGlow(rel) * ${NIGHT_GAIN};
   return c * mix(vec3f(1.0), vec3f(0.5, 0.62, 0.95) * mix(1.0, 0.13, smoothstep(0.3, 3.0, fp)), ${f4(DUSK_K)}) * (1.0 - 0.7 * water)
-         + ((add * mix(1.0, 0.8, smoothstep(1500.0, 12000.0, length(rel)))
-         + win * mix(1.0, 0.85, smoothstep(1500.0, 12000.0, length(rel)))) * ${NIGHT_GAIN} + towerGlow(rel) * ${NIGHT_GAIN}) * ${f4(DUSK_K)};
+         + nightDesat(emissive) * ${f4(DUSK_K)};
 }`;
 // 季節の色（今のビューアの seasonTint を WGSL に）。色は線形の値で受け取って返す。pw は地球の座標での位置
 const SEASON_WGSL = season === undefined ? 'fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f { return lin; }' : /* wgsl */`
