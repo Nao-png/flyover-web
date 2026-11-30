@@ -1,7 +1,19 @@
-// タイルをブラウザで読むとき（?raw=1）の展開の一部を WebAssembly（native.wasm。元は flyover/_native_wasm.c）でする。
-// c3m.js の huffDecode と、r3d.js の kBody・kFill・kReplay。結果は JavaScript 版と同じ（手元の C3M 196 枚・R3D 732 枚で
-// ビット単位で一致。R3D の展開は 14.5 秒 → 11.5 秒）。読み込む前と、読めないときは JavaScript 版を使う
+// flyover/earth/native-wasm.js
+// WebAssembly グルーコード: c3m.js (huffDecode / decodeClers / processClers) と
+// r3d.js (kBody / kFill / kReplay / clersFused / positionProg / uvIndices / uvProg) を
+// native.wasm にオフロードする。未ロード時は自動的に純 JS 実装へフォールバック。
 'use strict';
+
+const EB_ERRORS = {
+  [-1]: 'bufMetaCtr <= 0',
+  [-2]: 'writeBufOff <= 0',
+  [-3]: 'closeStar が終わらない',
+  [-4]: 'readBoundary が終わらない',
+  [-5]: 'S の境界が終わらない',
+  [-6]: 'unknown CLERS symbol',
+  [-7]: 'res1v_min1ag not -1',
+  [-10]: 'no decoding of data2',
+};
 
 function makeNativeWasm(instance) {
   const ex = instance.exports;
@@ -13,9 +25,9 @@ function makeNativeWasm(instance) {
     return p;
   }
 
-  // 表をページごとの配列から 1 本の配列にしたもの（表に一度だけ作って持たせる）
-  function ensureFlatTable(t) {
-    if (t._flat) return t._flat;
+  // ハフマン表を WASM の永続領域へ 1 回だけピン留め（毎タイルのテーブルコピーを排除）
+  function ensurePinnedTable(t) {
+    if (t._wasmPin) return t._wasmPin;
     let total = 0;
     const offs = new Int32Array(t.vals.length);
     for (let i = 0; i < t.vals.length; i++) {
@@ -29,23 +41,26 @@ function makeNativeWasm(instance) {
       const srcL = i === 0 ? t.lens0 : t.lens[i];
       for (let j = 0; j < srcL.length; j++) flatLens[offs[i] + j] = srcL[j] & 0xFF;
     }
-    t._flat = { flatVals, flatLens, offs };
-    return t._flat;
+    const pVals = ex.wasm_alloc_perm(flatVals.byteLength);
+    const pLens = ex.wasm_alloc_perm(flatLens.byteLength);
+    const pOffs = ex.wasm_alloc_perm(offs.byteLength);
+    if (!pVals || !pLens || !pOffs) throw new Error('WASM perm alloc failed');
+    new Int32Array(mem.buffer, pVals, flatVals.length).set(flatVals);
+    new Int32Array(mem.buffer, pLens, flatLens.length).set(flatLens);
+    new Int32Array(mem.buffer, pOffs, offs.length).set(offs);
+    t._wasmPin = { pVals, pLens, pOffs };
+    return t._wasmPin;
   }
 
   function huffDecode(t, data, len1, len2) {
     const out = new Uint8Array(len1 + 3);
     if (len1 < 2) return out;
     const n = len1 >> 1;
-    const { flatVals, flatLens, offs } = ensureFlatTable(t);
+    const { pVals, pLens, pOffs } = ensurePinnedTable(t);
 
-    // ビッグエンディアンの 32 ビットの語にし、後ろに 0 を 16 バイト足す
     const nWords = ((len2 + 16) >> 2);
     ex.wasm_reset();
     const pWords = alloc(nWords * 4);
-    const pVals = alloc(flatVals.byteLength);
-    const pLens = alloc(flatLens.byteLength);
-    const pOffs = alloc(offs.byteLength);
     const pOut = alloc(n * 2);
 
     const u32 = new Uint32Array(mem.buffer, pWords, nWords);
@@ -61,10 +76,6 @@ function makeNativeWasm(instance) {
     } else {
       for (let i = fullWords; i < nWords; i++) u32[i] = 0;
     }
-
-    new Int32Array(mem.buffer, pVals, flatVals.length).set(flatVals);
-    new Int32Array(mem.buffer, pLens, flatLens.length).set(flatLens);
-    new Int32Array(mem.buffer, pOffs, offs.length).set(offs);
 
     ex.huffman_decode_wasm(pWords, len2, n, pVals, pLens, pOffs, pOut);
     new Uint8Array(out.buffer, 0, n * 2).set(new Uint8Array(mem.buffer, pOut, n * 2));
@@ -140,7 +151,140 @@ function makeNativeWasm(instance) {
     return out;
   }
 
-  return { huffDecode, kBody, kFill, kReplay };
+  function decodeClers(b2, res9, b5unkn32, opp) {
+    ex.wasm_reset();
+    const pB2 = alloc(b2.length);
+    const pOpp = alloc(opp.byteLength);
+    const pMeta = alloc(res9 * 4);
+    const pClers = alloc(res9 * 3);
+    const pPair = alloc(8);
+
+    new Uint8Array(mem.buffer, pB2, b2.length).set(b2);
+    new Int32Array(mem.buffer, pOpp, opp.length).set(opp);
+
+    const err = ex.edgebreaker_decode_clers_wasm(pB2, b2.length, res9, b5unkn32, pOpp, opp.length, pMeta, pClers, pPair);
+    if (err) throw new Error('no decoding of data2');
+    const pair = new Int32Array(mem.buffer, pPair, 2);
+    const meta = new Int32Array(res9);
+    const clers = new Uint8Array(res9 * 3);
+    meta.set(new Int32Array(mem.buffer, pMeta, res9));
+    clers.set(new Uint8Array(mem.buffer, pClers, res9 * 3));
+    return { metaCtr: pair[0], meta, wbo: pair[1], clers };
+  }
+
+  function processClers(meta, metaCtr, clers, wbo, b5unkn32, res1, a, b) {
+    ex.wasm_reset();
+    const pMeta = alloc(meta.byteLength);
+    const pClers = alloc(clers.length);
+    const pA = alloc(a.byteLength);
+    const pB = alloc(b.byteLength);
+    const pTmp = alloc(Math.max(1, 3 * wbo) * 4);
+
+    new Int32Array(mem.buffer, pMeta, meta.length).set(meta);
+    new Uint8Array(mem.buffer, pClers, clers.length).set(clers);
+    new Int32Array(mem.buffer, pA, a.length).set(a);
+    new Int32Array(mem.buffer, pB, b.length).set(b);
+
+    const err = ex.edgebreaker_process_clers_wasm(
+      pMeta, meta.length, metaCtr, pClers, clers.length, wbo, b5unkn32, res1, pA, pB, a.length, pTmp
+    );
+    if (err) throw new Error(EB_ERRORS[err] || ('processClers error ' + err));
+    a.set(new Int32Array(mem.buffer, pA, a.length));
+    b.set(new Int32Array(mem.buffer, pB, b.length));
+  }
+
+  // R3D 用: decodeClers -> processClers を WASM 内で連続実行（meta / clers の JS コピーを排除）
+  function clersFused(b2, F, nb, V, a) {
+    const n3 = 3 * F;
+    ex.wasm_reset();
+    const pB2 = alloc(b2.length);
+    const pA = alloc(n3 * 4);
+    const pB = alloc(n3 * 4);
+    const pMeta = alloc(F * 4);
+    const pClers = alloc(n3);
+    const pTmp = alloc(n3 * 4);
+
+    new Uint8Array(mem.buffer, pB2, b2.length).set(b2);
+    new Int32Array(mem.buffer, pA, n3).set(a);
+
+    const err = ex.edgebreaker_clers_fused_wasm(pB2, b2.length, F, nb, V, pA, pB, pMeta, pClers, pTmp);
+    if (err) throw new Error(EB_ERRORS[err] || ('clersFused error ' + err));
+    a.set(new Int32Array(mem.buffer, pA, n3));
+    const cor = new Int32Array(n3);
+    cor.set(new Int32Array(mem.buffer, pB, n3));
+    return cor;
+  }
+
+  function positionProg(cor, a, F, V) {
+    ex.wasm_reset();
+    const pCor = alloc(cor.byteLength);
+    const pA = alloc(a.byteLength);
+    const pSeen = alloc(V);
+    const pDone = alloc(F);
+    const pQueue = alloc(F * 4);
+    const pProg = alloc(V * 5 * 4);
+
+    new Int32Array(mem.buffer, pCor, cor.length).set(cor);
+    new Int32Array(mem.buffer, pA, a.length).set(a);
+
+    const m = ex.r3d_position_prog_wasm(pCor, pA, F, V, pSeen, pDone, pQueue, pProg);
+    const prog = new Int32Array(m * 5);
+    prog.set(new Int32Array(mem.buffer, pProg, m * 5));
+    return prog;
+  }
+
+  function uvIndices(cor, a, nib, F, V) {
+    ex.wasm_reset();
+    const pCor = alloc(cor.byteLength);
+    const pA = alloc(a.byteLength);
+    const pNib = alloc(nib.length);
+    const pDone = alloc(F);
+    const pTriChart = alloc(F * 4);
+    const pRes = alloc(3 * F * 4);
+    const pUvof = alloc(V * 4);
+    const pStamp = alloc(V * 4);
+    const pKidII = alloc(3 * F * 4);
+    const pKidAV = alloc(3 * F * 4);
+    const pKidN = alloc(F * 4);
+    const pKidI = alloc(F * 4);
+
+    new Int32Array(mem.buffer, pCor, cor.length).set(cor);
+    new Int32Array(mem.buffer, pA, a.length).set(a);
+    new Uint8Array(mem.buffer, pNib, nib.length).set(nib);
+
+    const U = ex.r3d_uv_indices_wasm(
+      pCor, pA, pNib, F, V, pDone, pTriChart, pRes, pUvof, pStamp, pKidII, pKidAV, pKidN, pKidI
+    );
+    const res = new Int32Array(3 * F);
+    const triChart = new Int32Array(F);
+    res.set(new Int32Array(mem.buffer, pRes, 3 * F));
+    triChart.set(new Int32Array(mem.buffer, pTriChart, F));
+    return { res, U, triChart };
+  }
+
+  function uvProg(res, a, F, U) {
+    ex.wasm_reset();
+    const pRes = alloc(res.byteLength);
+    const pA = alloc(a.byteLength);
+    const pKnown = alloc(U);
+    const pDone = alloc(F);
+    const pQueue = alloc(F * 4);
+    const pProg = alloc((3 * F + U) * 5 * 4);
+
+    new Int32Array(mem.buffer, pRes, res.length).set(res);
+    new Int32Array(mem.buffer, pA, a.length).set(a);
+
+    const m = ex.r3d_uv_prog_wasm(pRes, pA, F, U, pKnown, pDone, pQueue, pProg);
+    const prog = new Int32Array(m * 5);
+    prog.set(new Int32Array(mem.buffer, pProg, m * 5));
+    return prog;
+  }
+
+  return {
+    huffDecode, kBody, kFill, kReplay,
+    decodeClers, processClers, clersFused,
+    positionProg, uvIndices, uvProg,
+  };
 }
 
 async function loadNativeWasm(url = 'native.wasm') {

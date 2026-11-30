@@ -410,6 +410,11 @@ function makeR3D({ decodeClers, processClers, getWasm = () => null }) {
       if (va >= 0) a[va] = vb;
       if (vb >= 0) a[vb] = va;
     }
+    const w = getWasm();
+    if (w && w.clersFused) {
+      const cor = w.clersFused(b2, F, nb, V, a);
+      return { cor, a, V };
+    }
     const cl = decodeClers(b2, F, nb, a);
     const b = new Int32Array(3 * F).fill(-1);
     processClers(cl.meta, cl.metaCtr, cl.clers, cl.wbo, nb, V, a, b);
@@ -442,6 +447,7 @@ function makeR3D({ decodeClers, processClers, getWasm = () => null }) {
     return best[1];
   }
   function positionProg(cor, a, F, V) {
+    const w = getWasm(); if (w && w.positionProg) return w.positionProg(cor, a, F, V);
     const seen = new Uint8Array(V), done = new Uint8Array(F), prog = new Int32Array(V * 5), queue = new Int32Array(F);
     let m = 0;
     const put = (k, v, x = 0, y = 0, z = 0) => { prog.set([k, v, x, y, z], 5 * m); m++; };
@@ -475,6 +481,7 @@ function makeR3D({ decodeClers, processClers, getWasm = () => null }) {
     return o >= 0 && ((nib[Math.floor(o / 3)] >> (o % 3)) & 1) === 1;
   };
   function uvIndices(cor, a, nib, F, V) {
+    const w = getWasm(); if (w && w.uvIndices) return w.uvIndices(cor, a, nib, F, V);
     const done = new Uint8Array(F), triChart = new Int32Array(F), res = new Int32Array(3 * F).fill(-1);
     const uvof = new Int32Array(V), stamp = new Int32Array(V);
     const kidII = new Int32Array(F * 3), kidAV = new Int32Array(F * 3), kidN = new Int32Array(F), kidI = new Int32Array(F);
@@ -524,6 +531,7 @@ function makeR3D({ decodeClers, processClers, getWasm = () => null }) {
     return { res, U: n, triChart };
   }
   function uvProg(res, a, F, U) {
+    const w = getWasm(); if (w && w.uvProg) return w.uvProg(res, a, F, U);
     const known = new Uint8Array(U), done = new Uint8Array(F), prog = new Int32Array((3 * F + U) * 5), queue = new Int32Array(F);
     let m = 0;
     const put = (k, v, x = 0, y = 0, z = 0) => { prog.set([k, v, x, y, z], 5 * m); m++; };

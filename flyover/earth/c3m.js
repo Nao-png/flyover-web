@@ -171,6 +171,7 @@ function readBufs(dv, bytes, off, ta, tb) {
 
 const C = 67, L = 76, E = 69, R = 82, S = 83, P = 80;
 function decodeClers(b2, res9, b5unkn32, opp) {
+  if (_wasm) return _wasm.decodeClers(b2, res9, b5unkn32, opp);
   const meta = new Int32Array(res9), clers = new Uint8Array(res9 * 3);
   let wbo = 0;
   if (b5unkn32 === 0 && res9 > 0) { wbo = 1; clers[0] = P; }
@@ -267,6 +268,7 @@ function readBoundary(a, b, some, vert) {
 }
 
 function processClers(meta, metaCtr, clers, wbo, b5unkn32, res1, a, b) {
+  if (_wasm) { _wasm.processClers(meta, metaCtr, clers, wbo, b5unkn32, res1, a, b); return; }
   if (metaCtr <= 0) throw new Error('bufMetaCtr <= 0');
   if (wbo <= 0) throw new Error('writeBufOff <= 0');
   const n = a.length, nm = meta.length, nc = clers.length;
