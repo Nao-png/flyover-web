@@ -3158,6 +3158,9 @@ let animTex = null;
 const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, format) : null;
 // 夜の水面の映り込み（gpu-reflect.js）。?reflect=0 で使わない
+// 夜景の Screen-Space GI＋Clustered 3D 点光源（gpu-night-gi.js）。?gi=0 で使わない、?gi=1.5 などで強さ（既定 1）
+const NIGHT_GI = NIGHT && params.get('gi') !== '0' ? Math.max(num('gi', 1), 0) : 0;
+const nightGI = NIGHT_GI > 0 && typeof makeNightGI === 'function' ? makeNightGI(device, format) : null;
 const reflectNight = NIGHT && params.get('reflect') !== '0'
   ? makeReflect(device, format, WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'))) : null;
 const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
@@ -3167,6 +3170,10 @@ function reflectU(frame, w, h) {
   return { vp: new Float32Array(frame.vp), ivp: new Float32Array(mat4inv(frame.vp)),
     nup: [...norm(grid), NIGHT && TRAFFIC ? (performance.now() / 1000) % 600 : 0],
     ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, strength: REFLECT_K };
+}
+function giU(frame, w, h) {
+  const ru = reflectU(frame, w, h);
+  return { ivp: ru.ivp, near: ru.near, strength: NIGHT_GI * DUSK_K, time: ru.nup[3], cityGlow };
 }
 // 光芒の太陽: 画面の位置 [u, v] と強さ。太陽が画面の外へ出るほど（画面の端から縦横の半分ほどで 0）、地平線の下 3° より低いほど弱め、
 // カメラの後ろなら 0
@@ -3197,7 +3204,7 @@ function resize() {
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
   // にじみを足すときは、いったんこの画像に描いてから画面に重ねる
-  sceneTex = bloom || godrays || reflectNight ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  sceneTex = bloom || godrays || reflectNight || nightGI ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
   depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
@@ -3467,7 +3474,8 @@ function render() {
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: f.depth.createView(), oit: f.oit, ms: false, out: view, size: [f.w, f.h], depthTex: f.depth }, query && query.set);
     // 光芒を足し（足した画面は光芒の側のテクスチャ）、にじみを足しながら（なければそのまま）画面に引き伸ばす
     const sunR = godraySun(frame.vp);
-    const base = reflectNight ? reflectNight.apply(enc, f.color, f.depth, false, f.w, f.h, waveView, waveSampler, reflectU(frame, f.w, f.h)) : f.color;
+    const lit = nightGI ? nightGI.apply(enc, f.color, f.depth, false, f.w, f.h, giU(frame, f.w, f.h)) : f.color;
+    const base = reflectNight ? reflectNight.apply(enc, lit, f.depth, false, f.w, f.h, waveView, waveSampler, reflectU(frame, f.w, f.h)) : lit;
     const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
     if (bloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
     else blit(enc, pipeFor(format, 'fs'), src.createView(), screen);
@@ -3479,8 +3487,10 @@ function render() {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
       const sunR = godraySun(frame.vp);
       let src = sceneTex;
+      // 夜景の間接光（SSGI＋Clustered 3D 点光源）
+      if (nightGI) src = nightGI.apply(enc, src, depthTex, SAMPLES > 1, W, H, giU(frame, W, H));
       // 夜の水面の映り込み
-      if (reflectNight) src = reflectNight.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, waveView, waveSampler, reflectU(frame, W, H));
+      if (reflectNight) src = reflectNight.apply(enc, src, depthTex, SAMPLES > 1, W, H, waveView, waveSampler, reflectU(frame, W, H));
       if (godrays) {
         if (bloom) src = godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR) || src;
         else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
@@ -3523,7 +3533,7 @@ async function shot(SW, SH) {
   const color = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const depth = device.createTexture({ size: [SW, SH], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const dpr = devicePixelRatio || 1;
-  let oit = null, scene = null, chain = null, gchain = null, rchain = null;
+  let oit = null, scene = null, chain = null, gchain = null, rchain = null, gichain = null;
   const cssH = Math.min(SH / dpr, canvas.clientHeight * 2);
   shooting = { SW, SH, cssH };
   try {
@@ -3543,12 +3553,13 @@ async function shot(SW, SH) {
     device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
     const enc = device.createCommandEncoder();
     oit = oitTextures(SW, SH, 1);
-    if (bloom || godrays || reflectNight) scene = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    if (bloom || godrays || reflectNight || nightGI) scene = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const view = (scene || color).createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: depth.createView(), oit, ms: false, out: view, size: [SW, SH], depthTex: depth });
     if (scene) {
       let src = scene;
-      if (reflectNight) { rchain = reflectNight.applyOnce(enc, scene, depth, false, SW, SH, waveView, waveSampler, reflectU(frame, SW, SH)); src = rchain.tex; }
+      if (nightGI) { gichain = nightGI.applyOnce(enc, src, depth, false, SW, SH, giU(frame, SW, SH)); src = gichain.tex; }
+      if (reflectNight) { rchain = reflectNight.applyOnce(enc, src, depth, false, SW, SH, waveView, waveSampler, reflectU(frame, SW, SH)); src = rchain.tex; }
       const sunR = godraySun(frame.vp);
       if (godrays) {
         gchain = godrays.applyOnce(enc, src, depth, false, SW, SH, sunR, bloom ? undefined : color.createView());
@@ -3575,7 +3586,7 @@ async function shot(SW, SH) {
     c.getContext('2d').putImageData(img, 0, 0);
     return c;
   } finally {
-    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (rchain) rchain.destroy();
+    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (gichain) gichain.destroy(); if (rchain) rchain.destroy();
     shooting = null; sel = null; dirty = true;
   }
 }
