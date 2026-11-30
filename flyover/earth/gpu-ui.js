@@ -8,7 +8,7 @@ const { RAD, add, sub, mul, dot, cross, len, norm, clamp, lerp3, ecef, geodetic,
 const { cam, cfg, canvas } = GE;
 const $ = id => document.getElementById(id);
 // 下の帯とスクリーンショットの出典。夜景では道路の街灯に OpenStreetMap のデータを使う（ODbL。表記が要る）
-const CREDITS = '画像・3D © Apple' + (cfg.r3d && new URLSearchParams(location.search).get('light') === 'night'
+const CREDITS = '画像・3D © Apple' + (cfg.r3d && ['night', 'dusk'].includes(new URLSearchParams(location.search).get('light') || '')
   ? '、道路 © OpenStreetMap contributors、夜の明るさ NASA Black Marble' : '');
 
 // ---------------------------------------------------------------- 視点の計算

@@ -35,6 +35,17 @@ ROADS = {
 # 夜に投光器で照らされる範囲（層, 種類） -> 明るさ 0〜255。港の埠頭や工場の構内（landuse の industrial）と、空港の
 # エプロン（aeroway の apron）。上空から見た夜景では、橙の塊に見える
 AREAS = {("landuse", "industrial"): 160, ("aeroway", "apron"): 255}
+# 車が左側を走る国と地域のおおよその範囲（緯度の南端, 北端, 経度の西端, 東端）。Flyover のある所を中心に、四角で大まかに
+# （国境の近くは外れることがある）。日本、英国とアイルランド、オーストラリア、ニュージーランド、インドのあたり、タイ、
+# マレーシア・シンガポール・インドネシア、香港、南アフリカのあたり
+LEFT_HAND = [(24, 46, 122, 146), (49.8, 61, -11, 2), (-44, -10, 112, 154), (-48, -34, 166, 179),
+             (6, 30, 68, 92), (5.6, 20.5, 97.3, 105.6), (-11, 7, 95, 141), (22.1, 22.6, 113.8, 114.5),
+             (-35, -22, 16, 33)]
+
+
+def left_hand(lat, lon):
+    """(lat, lon) [°] で車が左側を走るか（LEFT_HAND のおおよその範囲）"""
+    return any(a <= lat <= b and c <= lon <= d for a, b, c, d in LEFT_HAND)
 
 
 def _varint(b, i):
@@ -303,6 +314,74 @@ class OSM:
             im = self.night_light(z, x, y)
         out = io.BytesIO()
         im.save(out, "PNG", optimize=False, compress_level=1)
+        return out.getvalue()
+
+    def direction(self, z, x, y):
+        """Flyover のタイル（z/x/y）の範囲を上から見た道路の向きの PNG（SIZE px 四方、北が上。夜景の車と街灯の列用）。
+        赤と緑: 道路の向き θ（画像の座標。右が東、下が南）を 2 倍の角度で cos 2θ・sin 2θ にして 0〜255 に（向きの逆は同じ
+        値になるので、ぼかしても混ざって消えない）。θ は -45°〜135° に決める（向きの基準の切れ目は避けられないので、
+        碁盤の目の街に多い南北・東西の道路ではなく、斜めに置く。ビューアも同じように戻す）。
+        青: 道路を横切る位置（-1〜1 を 0〜255 に。中心線が 0.5、θ の向きに進んで右の端が 1）。車が左側を走る国（left_hand）
+        では左右を逆にして入れる（ビューアは、いつも「右の側の車は θ の向きに進む」とすればよい）。
+        道路のない所は赤と緑が 128（向きなし）。太い道で細い道を上書きする。アルファはいつも 255（ブラウザが GPU に
+        載せるときに、色にアルファを掛けることがあるので、意味を持たせない。道路の幅はビューアが道路の画像の種類から
+        決める）。ズーム 13〜20。"""
+        import numpy as np
+        from PIL import Image
+
+        cover, mpp = self._cover(z, x, y)
+        items = []
+        for tx, ty in cover:
+            extent, rs, _ = roads(self.tile(tx, ty))
+            px = self._to_px(z, x, y, tx, ty, extent)
+            for cls, br, lines in rs:
+                for ln in lines:
+                    items.append((ROADS[cls][1], cls, px(ln)))
+        items.sort(key=lambda it: it[0])                   # 細い道から描いて、太い道で上書きする
+        n = 1 << z
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 0.5) / n))))
+        lon = (x + 0.5) / n * 360 - 180
+        flip = -1.0 if left_hand(lat, lon) else 1.0
+        c2 = np.zeros((SIZE, SIZE), np.float32)
+        s2 = np.zeros((SIZE, SIZE), np.float32)
+        cross = np.zeros((SIZE, SIZE), np.float32)
+        for v, cls, pts in items:
+            hw = max(0.75, ROADS[cls][0] / mpp / 2)        # 幅の半分 [px]
+            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                dx, dy = x1 - x0, y1 - y0
+                L2 = dx * dx + dy * dy
+                if L2 < 1e-9:
+                    continue
+                L = math.sqrt(L2)
+                # 2 倍の角度を 8 ビットにしてから戻した向きを、左右の基準にする（ビューアが読む向きと同じ。南北の道路では
+                # θ が ±90° の境にあり、そのまま決めると、丸めで読む向きだけが逆になって左右が入れ替わった）
+                th2 = 2 * math.atan2(dy, dx)
+                cq, sq = (round((math.cos(th2) * 0.5 + 0.5) * 255) / 255 * 2 - 1,
+                          round((math.sin(th2) * 0.5 + 0.5) * 255) / 255 * 2 - 1)
+                thq = math.atan2(sq, cq) / 2
+                if thq <= -math.pi / 4:          # 向きは -45°〜135° にとる（切れ目を、南北や東西の道路でなく斜めに）
+                    thq += math.pi
+                ux, uy = math.cos(thq), math.sin(thq)
+                # 端の外側 1.5 px まで描く（横切る位置は ±1 で止める）。ビューアが補間しても道路の端の値が外の値と
+                # 混ざって縮まないよう（道路の外はビューアが道路の画像で除く）
+                R = hw + 1.5
+                i0, i1 = max(0, int(math.floor(min(x0, x1) - R))), min(SIZE, int(math.ceil(max(x0, x1) + R)) + 1)
+                j0, j1 = max(0, int(math.floor(min(y0, y1) - R))), min(SIZE, int(math.ceil(max(y0, y1) + R)) + 1)
+                if i0 >= i1 or j0 >= j1:
+                    continue
+                X, Y = np.meshgrid(np.arange(i0, i1) + 0.5, np.arange(j0, j1) + 0.5)
+                rx, ry = X - x0, Y - y0
+                t = np.clip((rx * dx + ry * dy) / L2, 0, 1)
+                m = np.hypot(rx - t * dx, ry - t * dy) <= R
+                if not m.any():
+                    continue
+                c2[j0:j1, i0:i1][m] = cq
+                s2[j0:j1, i0:i1][m] = sq
+                cross[j0:j1, i0:i1][m] = np.clip((ux * ry - uy * rx)[m] / hw, -1, 1) * flip
+        to8 = lambda a: np.clip(np.round((a * 0.5 + 0.5) * 255), 0, 255).astype(np.uint8)
+        img = np.stack([to8(c2), to8(s2), to8(cross), np.full((SIZE, SIZE), 255, np.uint8)], -1)
+        out = io.BytesIO()
+        Image.fromarray(img, "RGBA").save(out, "PNG", optimize=False, compress_level=1)
         return out.getvalue()
 
     def image(self, z, x, y):

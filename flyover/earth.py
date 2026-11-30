@@ -8,6 +8,8 @@
     /api/r3d/<z>/<x>/<y>.bin           新しい Flyover のタイルの R3D を、同じく受け取ったまま（--r3d のとき）。
                                        ないときは 204（ビューアは /api/c3m/ を使う）。?shade=1 なら、そのあとに材質
                                        ごとの日の当たり方の画像を付ける（&night=1 ならガラスの地図も。shade_block を見よ）
+    /api/roads|areas|lights|roaddir/<z>/<x>/<y>.png
+                                       夜景の画像（道路、範囲、夜の明るさ、道路の向き。Earth.night_image を見よ）
     /api/sat/<z>/<x>/<y>.jpg           衛星画像
     /api/terrain/<level>/<x>/<y>.bin   地形（地理座標のタイル、65 x 65 の float32 の楕円体高と、
                                        これより細かいタイルがないとき 1 になる float32 が 1 つ）
@@ -309,22 +311,28 @@ class Earth:
         """夜景の画像（flyover/osm.py。OpenStreetMap のデータを OpenFreeMap から、夜の明るさを NASA の Black Marble から取る）。
         roads: Flyover のタイルの範囲の道路（アルファは夜の明るさ。cache/osm/night3/）、areas: 水面・商業地・線路・競技場
         （cache/osm/areas2/）。どちらもズーム 13〜20。lights: 遠くの地面用の夜の明るさ（ズーム 0〜20、cache/osm/lights/）。
+        roaddir: 道路の向きと横切る位置（車の流れと街灯の列用。ズーム 13〜20、cache/osm/roaddir4/。osm.OSM.direction）。
         範囲の外は None。"""
-        dirs = {"roads": ("night3", 13), "areas": ("areas2", 13), "lights": ("lights", 0)}
+        dirs = {"roads": ("night3", 13), "areas": ("areas2", 13), "lights": ("lights", 0), "roaddir": ("roaddir4", 13)}
         name, zmin = dirs[kind]
         if not zmin <= z <= 20:
             return None
         path = os.path.join(self.cache_dir, "osm", name, str(z), f"{x}_{y}.png")
         if os.path.exists(path):
             return open(path, "rb").read()
-        if self.osm is None:
-            self.osm = osm.OSM(self.cache_dir)
-        out = {"roads": self.osm.image, "areas": self.osm.areas, "lights": self.osm.night_tile}[kind](z, x, y)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{threading.get_ident()}.tmp"
-        open(tmp, "wb").write(out)
-        os.replace(tmp, path)
-        return out
+        with self._lock(("night", kind, z, x, y)):          # 同じ画像を同時に頼まれても 1 回だけ作る
+            if os.path.exists(path):
+                return open(path, "rb").read()
+            with self._lock(("osm",)):
+                if self.osm is None:
+                    self.osm = osm.OSM(self.cache_dir)
+            out = {"roads": self.osm.image, "areas": self.osm.areas, "lights": self.osm.night_tile,
+                   "roaddir": self.osm.direction}[kind](z, x, y)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = f"{path}.{threading.get_ident()}.tmp"
+            open(tmp, "wb").write(out)
+            os.replace(tmp, path)
+            return out
 
     def captured(self, z, x, y):
         """新しい Flyover の写真を撮った時刻（Unix 時刻）。なければ None。時刻はズーム 20 のタイルにしか
@@ -361,7 +369,7 @@ ROUTES = [
     (re.compile(r"/api/sat/(\d+)/(\d+)/(\d+)\.jpg"), "sat"),
     (re.compile(r"/api/terrain/(\d+)/(\d+)/(\d+)\.bin"), "terrain"),
     (re.compile(r"/api/captured/(\d+)/(\d+)/(\d+)"), "captured"),
-    (re.compile(r"/api/(roads|areas|lights)/(\d+)/(\d+)/(\d+)\.png"), "night"),
+    (re.compile(r"/api/(roads|areas|lights|roaddir)/(\d+)/(\d+)/(\d+)\.png"), "night"),
 ]
 
 

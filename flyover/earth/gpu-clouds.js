@@ -314,6 +314,9 @@ fn clMarch(o: vec3f, v: vec3f, nf: vec2f, cosT: f32, jitter: f32, startTexels: f
         let gi = lt.skyG + (1.0 - CL_COVERAGE) * lt.sunG;
         radiance += 0.3 / PI * gi * exp(-odG) / (4.0 * PI);
       }
+      // 夜の街明かり（fr.sunP.y がカメラのまわりの夜の明るさ、z が強さ。昼は 0）: 雲の底ほど、下から暖かい色で照らす
+      // （都会の夜空の、街明かりで赤茶から橙にぼんやり光る雲）
+      radiance += vec3f(1.0, 0.62, 0.35) * (fr.sunP.y * fr.sunP.z) * (1.0 - a) * (1.0 - a);
       // 空の光（上ほど多い、大まかな近似）
       radiance += skyI / (4.0 * PI) * dot(w.hf * 0.5 + 0.5, m.weight);
       radiance *= m.scattering;
