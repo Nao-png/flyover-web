@@ -9,7 +9,7 @@ function makeReflect(device, format, wavesWGSL) {
   const STEPS = 40;
   const code = /* wgsl */`
 // vp・ivp: カメラを原点にした位置と画面の行列とその逆。nup: カメラの真上の向きと w に波の時刻 [秒]。
-// ngrid: 波を決める 20 km ごとの区切りの点からカメラまで [m] と w に 1 画素の角度。misc: x 近い面の距離 [m]、y 強さ
+// ngrid: 波を決める 20 km ごとの区切りの点からカメラまで [m] と w に 1 画素の角度。misc: x 近い面の距離 [m]、y 強さ、z 明かりの映り込みの割合
 struct P { vp: mat4x4f, ivp: mat4x4f, nup: vec4f, ngrid: vec4f, misc: vec4f };
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> p: P;
@@ -73,6 +73,10 @@ fn hash2(q: vec2f) -> f32 {
   var t = max(dist * 0.02, 1.0);
   var hit = vec3f(0.0);
   var found = 0.0;
+  // 当たった所が明かり（明るい画素。にじみを掛ける前の窓は 0.4〜0.5 ほど、明かりのない壁は 0.2 より暗い）なら 1。画面は
+  // 8 ビットで 1 で頭打ちなので、本当はずっと明るい窓や街灯も 1 までしか残っていない。そのまま Fresnel（真上から見て 0.02 ほど）を掛けると映った明かりがほとんど見えないので、明かりに当たった
+  // ときは割合を misc.z まで上げる（見えている明かりに近い明るさで映る）
+  var lit = 0.0;
   // 通った空の画素（奥行き 0）の色。何にも当たらずに画面の外へ出たら、最後に通った空を映す（夕暮れの青い空が映り、
   // 画面の上の端で映り込みが急に途切れない）
   var sky = vec3f(0.0);
@@ -99,6 +103,7 @@ fn hash2(q: vec2f) -> f32 {
           let edge = smoothstep(0.0, 0.12, 1.0 - max(abs(n2.x), abs(n2.y)));
           hit = pow(s4.rgb, vec3f(2.2)) * edge;
           found = 1.0;
+          lit = smoothstep(0.3, 0.5, max(s4.r, max(s4.g, s4.b)));
         }
         break;
       }
@@ -113,7 +118,8 @@ fn hash2(q: vec2f) -> f32 {
     if (depthAt(top) <= 0.0) { sky = textureLoad(src, top, 0).rgb; skyW = 1.0; }
   }
   let refl = select(pow(sky, vec3f(2.2)) * skyW, hit, found > 0.5);
-  let outc = base + refl * F * water * p.misc.y;
+  let Fl = mix(F, max(F, p.misc.z), lit);
+  let outc = base + refl * Fl * water * p.misc.y;
   return vec4f(pow(outc, vec3f(1.0 / 2.2)), 1.0);
 }`;
   const pipes = {};
@@ -144,11 +150,11 @@ fn hash2(q: vec2f) -> f32 {
     return o;
   };
   // src（画面の形式。アルファに 1 - 水面）と depthTex（ms なら MSAA）から、映り込みを足した画面を作って返す（テクスチャ）。
-  // u: { vp, ivp, nup: [x, y, z, 時刻], ngrid: [x, y, z, 1 画素の角度], near, strength }。own は使い捨ての出力（スクリーンショット用）
+  // u: { vp, ivp, nup: [x, y, z, 時刻], ngrid: [x, y, z, 1 画素の角度], near, strength, light（明かりに当たったときの割合） }。own は使い捨ての出力（スクリーンショット用）
   function apply(enc, src, depthTex, ms, w, h, waveView, waveSampler, u, own) {
     const P = forMs(ms), o = own || outFor(w, h);
     const f = new Float32Array(48);
-    f.set(u.vp, 0); f.set(u.ivp, 16); f.set(u.nup, 32); f.set(u.ngrid, 36); f.set([u.near, u.strength, 0, 0], 40);
+    f.set(u.vp, 0); f.set(u.ivp, 16); f.set(u.nup, 32); f.set(u.ngrid, 36); f.set([u.near, u.strength, u.light, 0], 40);
     device.queue.writeBuffer(o.ubuf, 0, f);
     const bind = device.createBindGroup({ layout: P.layout, entries: [
       { binding: 0, resource: src.createView() }, { binding: 1, resource: { buffer: o.ubuf } },

@@ -3191,12 +3191,14 @@ const godrays = GODRAYS > 0 ? makeGodrays(device, format) : null;
 const reflectNight = NIGHT && params.get('reflect') !== '0'
   ? makeReflect(device, format, WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'))) : null;
 const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
+// 映った明かり（明るい画素）の割合（?reflectLight=、0 で Fresnel のまま）
+const REFLECT_LIGHT = clamp(num('reflectLight', 0.6), 0, 1);
 // 映り込みのパスに渡す値（frameData と同じ区切りの点と時刻）
 function reflectU(frame, w, h) {
   const grid = cam.pos.map(v => Math.round(v / 20000) * 20000);
   return { vp: new Float32Array(frame.vp), ivp: new Float32Array(mat4inv(frame.vp)),
     nup: [...norm(grid), NIGHT && TRAFFIC ? (performance.now() / 1000) % 600 : 0],
-    ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, strength: REFLECT_K };
+    ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, strength: REFLECT_K, light: REFLECT_LIGHT };
 }
 // 光芒の太陽: 画面の位置 [u, v] と強さ。太陽が画面の外へ出るほど（画面の端から縦横の半分ほどで 0）、地平線の下 3° より低いほど弱め、
 // カメラの後ろなら 0
