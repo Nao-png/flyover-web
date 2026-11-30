@@ -73,7 +73,7 @@ Hold Alt while moving to move slowly.
 | Add | Effect |
 |---|---|
 | `?season=sakura`, `?season=momiji` | Trees become cherry blossoms or autumn leaves (with `--r3d`) |
-| `?light=morning`, `evening`, `cloudy`, `night` | Removes the shadows from the photos and lights them as morning, evening, cloudy or night (with `--r3d`). With `night`, the WebGPU viewer lights the windows (`?windows=0.3` and so on sets how many, `?bloom=0` turns off the glow, `?time=2` and so on sets the time of night (0–24, default 21), `?traffic=0` stops the car lights) |
+| `?light=morning`, `evening`, `cloudy`, `night`, `dusk` | Removes the shadows from the photos and lights them as morning, evening, cloudy, night or dusk (with `--r3d`). With `night` and `dusk`, the WebGPU viewer lights the windows (`?windows=0.3` and so on sets how many, `?bloom=0` turns off the glow, `?time=2` and so on sets the time (0–24, default 21, 18 at dusk), `?traffic=0` stops the car lights, `?reflect=0` turns off reflections on water, `?cityCloud=0.2` and so on sets how strongly city lights light the clouds). With `dusk`, `?dusk=-6` and so on sets the sun's height (default -4°; the lower, the more lights are on) |
 | `?sun=200,10` | Puts the sun at any azimuth and height (degrees). The light's color and strength come from the atmosphere (with `--r3d`) |
 | `?clouds=0.4` | Cloud amount in the sky (0–1, default 0.3; WebGPU viewer; ported from the clouds of [takram's three-geospatial](https://github.com/takram-design-engineering/three-geospatial); clouds cast shadows on the ground, with haze and light shafts). `?clouds=0` removes the cloud system. The cloud button (C key) shows or hides them |
 | `?look=apple`, `?look=google` | The look (same as the G key) |

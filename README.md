@@ -73,7 +73,7 @@ Alt キーを押しながら動かすと、ゆっくり動きます。
 | 付けるもの | 変わること |
 |---|---|
 | `?season=sakura`、`?season=momiji` | 木が桜・紅葉になる（`--r3d` のとき） |
-| `?light=morning`、`evening`、`cloudy`、`night` | 写真の影を取り除き、朝・夕方・曇り・夜の光にする（`--r3d` のとき）。`night` は WebGPU 版で窓に明かりがつく（`?windows=0.3` などで明かりの数、`?bloom=0` で光のにじみなし、`?time=2` などで時刻（0〜24 時、既定 21 時）、`?traffic=0` で車の光を止める） |
+| `?light=morning`、`evening`、`cloudy`、`night`、`dusk` | 写真の影を取り除き、朝・夕方・曇り・夜・夕暮れの光にする（`--r3d` のとき）。`night` と `dusk` は WebGPU 版で窓に明かりがつく（`?windows=0.3` などで明かりの数、`?bloom=0` で光のにじみなし、`?time=2` などで時刻（0〜24 時、既定 21 時、夕暮れは 18 時）、`?traffic=0` で車の光を止める、`?reflect=0` で水面の映り込みなし、`?cityCloud=0.2` などで雲を照らす街明かりの強さ）。`dusk` は `?dusk=-6` などで太陽の高さ（既定 -4°。沈むほど明かりがつく） |
 | `?sun=200,10` | 太陽を好きな方位・高さ（[°]）にする。光の色と強さは大気から求める（`--r3d` のとき） |
 | `?clouds=0.4` | 空の雲の量（0〜1、既定 0.3。WebGPU 版。[takram の three-geospatial](https://github.com/takram-design-engineering/three-geospatial) の雲を移したもの。地面に雲の影が落ち、霧と光芒もかかる）。`?clouds=0` で雲の仕組みごとなし。画面の雲のボタン（C キー）で出す・消すを切り替えられる |
 | `?look=apple`、`?look=google` | 色合い（G キーと同じ） |

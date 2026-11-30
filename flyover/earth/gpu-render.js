@@ -105,20 +105,30 @@ const LIGHTS = {
   evening: { sun: [255, 9], sunColor: [1.5, 0.78, 0.4], sky: [0.34, 0.3, 0.45] },
   cloudy: { sun: null, sky: [0.92, 0.95, 1.0] },
   night: { sun: null, sky: [0.007, 0.010, 0.022] },
+  // 夕暮れ（ブルーアワー）: 太陽が沈んだ直後（?dusk= で太陽の高さ [°]、既定 -4）。夜景の描き方で、空と建物を照らす空の光を
+  // 残し、太陽が沈むほど窓・街灯・車の明かりが少しずつつく（DUSK_K）
+  dusk: { sun: null, sky: null, dusk: true },
   check: { check: true, sun: null, sky: [1, 1, 1] },
 };
 // ?sun=方位,高さ（[°]）で、好きな太陽の光にする（光の色と強さは大気から。大気のない間は朝の値）
 const sunParam = (params.get('sun') || '').split(',').map(Number);
 if (sunParam.length === 2 && sunParam.every(Number.isFinite)) LIGHTS.sun = { ...LIGHTS.morning, sun: sunParam };
 const light = cfg.r3d ? LIGHTS[LIGHTS.sun ? 'sun' : params.get('light')] : undefined;
+// 夜の描き方を使う光（夜景と夕暮れ）
+const NIGHTLIKE = light === LIGHTS.night || light === LIGHTS.dusk;
+// 夕暮れの太陽の高さ [°] と、明かりのつき具合（+2° で 0、-6° で 1。夜景はいつも 1）
+const DUSK_EL = light === LIGHTS.dusk ? clamp(num('dusk', -4), -11, 5) : null;
+const DUSK_K = DUSK_EL === null ? 1 : clamp((2 - DUSK_EL) / 8, 0, 1);
+// 夕暮れの空の光（建物を照らす）: 夕方の空の光から夜の空の光へ、明かりのつき具合で移す
+if (light === LIGHTS.dusk) LIGHTS.dusk.sky = [0.2, 0.22, 0.36].map((v, i) => v + (LIGHTS.night.sky[i] - v) * DUSK_K);
 // 今使っている光（太陽の光と空の光）。太陽のある光は、大気の表ができたら大気から求めた値にする（sunlight.js）
 const lightNow = light ? { sunColor: light.sunColor || [0, 0, 0], sky: light.sky } : null;
 // ?light=night では窓に明かりをともす。サーバーに night=1 で頼むと、日の当たり方の画像の緑にガラスの地図（項目 8。
 // ガラス張りの壁や窓が黒い）が入る（flyover/glb.py）。?windows=0 で明かりなし、?windows=0.5 などで明かりの数の割合（既定 0.7）
-const NIGHT = light === LIGHTS.night && params.get('windows') !== '0';
+const NIGHT = NIGHTLIKE && params.get('windows') !== '0';
 // ?light= の朝・夕方・曇り・?sun= の水面を、空を映す面として描き直す（waterLin）。水面は OpenStreetMap の水面の画像
 // （/api/areas/、夜景と同じもの）で見分ける。夜は夜景の水面の描き方があるので使わない。?water=0 で使わない
-const WATER = !!light && !light.check && light !== LIGHTS.night && params.get('water') !== '0';
+const WATER = !!light && !light.check && !NIGHTLIKE && params.get('water') !== '0';
 // 太陽のある光（?light=morning・evening・?sun=）では、建物の影を今の太陽で落とす（影の地図。sunShadow）。写真の影は
 // 取り除いてあるので、影の地図がないと建物の影がなくなる。?shadows=0 で使わない
 const SHADOWS = !!(light && light.sun && !light.check) && params.get('shadows') !== '0';
@@ -126,7 +136,7 @@ const SHADOW_N = SHADOWS ? 4096 : 1;
 const WINDOWS_ON =Math.min(Math.max(num('windows', 0.22), 0), 1);
 // 夜景の時刻（?time=21 など。0〜24 時、既定 21 時）。時刻ごとの明かりの量（0〜1）の表を、1 時間ごとの値から線形に補う。
 // office: オフィスの窓（白い LED）、home: 住まいとホテルの窓（暖かい白）、shop: 店先とネオン、traffic: 車、stadium: 競技場
-const HOUR = ((num('time', 21) % 24) + 24) % 24;
+const HOUR = ((num('time', light === LIGHTS.dusk ? 18 : 21) % 24) + 24) % 24;   // 夕暮れは既定 18 時
 const byHour = vals => { const h0 = Math.floor(HOUR), f = HOUR - h0; return vals[h0] * (1 - f) + vals[(h0 + 1) % 24] * f; };
 const NIGHT_T = {
   office: byHour([.35, .28, .24, .22, .22, .25, .35, .55, .8, .9, .9, .9, .9, .9, .9, .95, 1, 1, 1, 1, .95, .85, .65, .5]),
@@ -138,20 +148,20 @@ const NIGHT_T = {
 // 動く車の光（夜景のとき。?traffic=0 で止める）。動かすために、止まっていても 0.1 秒ごとに描き直す
 const TRAFFIC = params.get('traffic') !== '0';
 // 光のにじみ（gpu-bloom.js）。夜は既定で使う。?bloom=0 で使わない、?bloom=1 で昼も。?bloom=0.5 などで強さ（既定 1）
-const BLOOM = params.get('bloom') === null ? light === LIGHTS.night : params.get('bloom') !== '0';
+const BLOOM = params.get('bloom') === null ? NIGHTLIKE : params.get('bloom') !== '0';
 const BLOOM_STRENGTH = num('bloom', 0) > 0 && params.get('bloom') !== '1' ? num('bloom', 1) : 1;
-const BLOOM_THRESHOLD = light === LIGHTS.night ? 0.4 : 0.2;   // 夜は低いと街の明かり全体がにじんで白くぼやける
+const BLOOM_THRESHOLD = NIGHTLIKE ? 0.4 : 0.2;   // 夜は低いと街の明かり全体がにじんで白くぼやける
 // 画面の上の光芒（gpu-godrays.js）。昼と朝夕に使う（夜は使わない）。?godrays=0 で使わない、?godrays=1 などで強さ（既定 0.35。
 // 太陽が隠れていないときは光芒が太陽のまわりの光のかたまりになり、大気の太陽のまわりの明るさと重なるので控えめに）
-const GODRAYS = light === LIGHTS.night ? 0 : Math.max(num('godrays', 0.35), 0);
+const GODRAYS = NIGHTLIKE ? 0 : Math.max(num('godrays', 0.35), 0);
 // 空の太陽: ?light= に太陽があればそれ、夜は沈んだ太陽、ほかは昼の太陽（方位と高さ [°]）
-const atmoSun = light && light.sun ? light.sun : params.get('light') === 'night' ? [0, -20] : [150, 45];
+const atmoSun = light && light.sun ? light.sun : light === LIGHTS.dusk ? [255, DUSK_EL] : params.get('light') === 'night' ? [0, -20] : [150, 45];
 // 混合層のもやの上端 [km]（atmosphere.js の mixTop）。太陽の高さで、5° 以下の 0.4 km から 35° 以上の 1.5 km まで（朝夕は対流が
 // 弱く低い）。夜 0.3 km、曇り 1 km。?hazeTop=0.8 などで決める、?hazeTop=0 で元の指数の形
 const MIX_TOP = (() => {
   const v = num('hazeTop', NaN);
   if (Number.isFinite(v)) return v > 0 ? v : null;
-  if (light === LIGHTS.night) return 0.3;
+  if (NIGHTLIKE) return 0.3;
   if (light === LIGHTS.cloudy) return 1.0;
   return 0.4 + 1.1 * clamp((atmoSun[1] - 5) / 30, 0, 1);
 })();
@@ -161,17 +171,30 @@ const season = cfg.r3d ? SEASONS[params.get('season')] : undefined;
 const seasonStat = { tiles: 0, ms: 0, max: 0 };
 // 印は別のスレッド（gpu-season-worker.js）で付ける（1 タイルで 75 ms ほどかかり、メインスレッドでは画面が止まった）。
 // glb のバイト列と HEVC の面は、写さずに渡して返してもらう。?seasonw=0 でメインスレッドで付ける
-const seasonWorker = season !== undefined && params.get('seasonw') !== '0' ? new Worker('gpu-season-worker.js') : null;
+let seasonWorker = season !== undefined && params.get('seasonw') !== '0' ? new Worker('gpu-season-worker.js') : null;
 const seasonJobs = new Map();
 let seasonId = 0;
-if (seasonWorker) seasonWorker.onmessage = ({ data }) => { const done = seasonJobs.get(data.id); seasonJobs.delete(data.id); done(data); };
-const seasonMark = (buf, planes, fine) => new Promise(resolve => {
+// スレッドが落ちたら、待っているものを全部失敗にして（glb は渡してしまったので戻らない。タイルの読み込みの失敗になる）、作り直す
+const seasonInit = w => {
+  w.onmessage = ({ data }) => { const job = seasonJobs.get(data.id); seasonJobs.delete(data.id); if (job) job.resolve(data); };
+  w.onerror = e => {
+    for (const job of seasonJobs.values()) job.reject(new Error('gpu-season-worker.js: ' + (e.message || 'エラー')));
+    seasonJobs.clear();
+    w.terminate();
+    seasonWorker = seasonInit(new Worker('gpu-season-worker.js'));
+  };
+  return w;
+};
+if (seasonWorker) seasonInit(seasonWorker);
+const seasonMark = (buf, planes, fine) => new Promise((resolve, reject) => {
   const id = ++seasonId;
-  seasonJobs.set(id, resolve);
+  seasonJobs.set(id, { resolve, reject });
   seasonWorker.postMessage({ id, buf, planes, fine },
     [buf.buffer, ...(planes || []).flatMap(p => p && p.y ? [p.y.buffer, p.uv.buffer] : [])]);
 });
 const SAMPLES = Number(params.get('msaa')) === 1 ? 1 : 4;
+// 読む順（Flyover と地面のタイル）。?loadorder=center で前の順（画面の中央に近いものから）。ふだんはカメラに近いものから
+const LOAD_CENTER = params.get('loadorder') === 'center';
 
 // ---------------------------------------------------------------- シェーダー
 
@@ -189,8 +212,8 @@ const NIGHT_GAIN = num('nightGain', 0.85).toFixed(3);
 // 夜の空とかすみ: 大気の表は、太陽の高さを -11.5° までしか持たないので、沈んだ太陽（-20°）でも薄明の暖かい色の光が
 // 残る（空が茶色っぽい灰色になった）。夜は 2 割に落とし、紺色の夜空を足す
 const NIGHT_SKY_WGSL = !NIGHT ? '' : /* wgsl */`
-  L *= 0.2;
-  L += NIGHT_HAZE * 0.4 * exp(-max(dot(v, normalize(fr.cam0.xyz)), 0.0) * 12.0) + vec3f(0.01, 0.02, 0.05);`;   // 地平線の光と紺色の夜空
+  L *= ${f4(1 + (0.2 - 1) * DUSK_K)};
+  L += (nightHaze() * 0.4 * exp(-max(dot(v, normalize(fr.cam0.xyz)), 0.0) * 12.0) + vec3f(0.01, 0.02, 0.05)) * ${f4(DUSK_K)};`;   // 地平線の光と紺色の夜空
 // 空の雲（gpu-clouds.js。takram の three-geospatial の雲を移したもの）。?clouds=0.4 などで雲の量（0〜1、既定 0.3）、
 // ?clouds=0 で雲の仕組みごとなし
 const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
@@ -248,7 +271,7 @@ fn nightGrade(c: vec3f) -> vec3f {
 `;
 const ATMO_BASE_WGSL = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
   .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
-  .replace('  return Aer(t, S * fr.balance.w);', NIGHT ? '  return Aer(t, S * 0.2 * fr.balance.w);' : '  return Aer(t, S * fr.balance.w);')
+  .replace('  return Aer(t, S * fr.balance.w);', NIGHT ? `  return Aer(t, S * ${f4(1 + (0.2 - 1) * DUSK_K)} * fr.balance.w);` : '  return Aer(t, S * fr.balance.w);')
   // 夜は、暗い所だけを紺色寄りに（色の仕上げ。明るさの曲線をかけたあとの値で、暗いほど強く。明かりの色は変えない）
   .replace('  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));',
     NIGHT ? '  return nightGrade(pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2)));' : '  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));')
@@ -261,6 +284,9 @@ const ATMO_BASE_WGSL = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, H
     + (NIGHT ? `\n  L += untone(min(towerGlow(v * 1.0e6) * ${NIGHT_GAIN}, vec3f(0.9))) / fr.balance.w;` : '')
     + '\n  let bal = select(vec3f(1.0), fr.balance.rgb, fr.cam0.w > 1.5);')
   + `const NIGHT_HAZE = ${v3w(NIGHT ? NIGHT_HAZE_RGB : [0, 0, 0])};
+// 街明かりで照らされたかすみの光: カメラのまわりの夜の明るさ（fr.sunP.y。0 が海や山、1 が大きな街の真ん中。cityGlow）で
+// 0.3〜1.7 倍（街の真ん中ほど地平線とかすみが暖かく明るく、海や山の方は暗い）
+fn nightHaze() -> vec3f { return NIGHT_HAZE * (0.3 + 1.4 * fr.sunP.y); }
 // 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。
 // 写真の色 c（sRGB）の日なた（lit）の所だけ暗くする（雲の影では空の光だけになり、線形で 3 割ほど）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
@@ -330,7 +356,23 @@ fn yuv(y: f32, c0: vec2f) -> vec3f {
   if (fr.lsky.w > 0.5) { rgb = pow(pow(rgb, vec3f(2.2)) * (fr.lsky.xyz + fr.lsun.xyz * fr.lsun.w), vec3f(1.0 / 2.2)); }
   ${NIGHT ? `// 夜景: Flyover のない遠くの地面にも街明かり。夜の明るさの 2 乗に比べた光の点（タイルの 2048 分の 1 の区画に 1 つまで）と、
   // 区画が 1 画素より小さいときはその平均のにじみ
-  let lin = pow(rgb, vec3f(2.2)) * 0.3 * vec3f(0.5, 0.62, 0.95);   // 紺色寄りの暗さに（nightAdd と同じ）
+  // 紺色寄りの暗さに（nightAdd と同じ。夕暮れは明かりのつき具合 DUSK_K で弱める）
+  // 水面の見当（Flyover のない海のタイルでは、水面の画像がない）: 暗く、青みがあり、緑（草木）でなく、夜の明るさが低い所。
+  // アルファに 1 - 水面を入れて、水面の映り込み（gpu-reflect.js）を乗せる（前は Flyover が空の海のタイルが、映り込みの
+  // ない真っ黒な四角になった）
+  let lum = dot(rgb, vec3f(0.2126, 0.7152, 0.0722));
+  // 平らで（面が上を向き）、低い所（楕円体高 60〜120 m 未満）だけ。遠くの山も暗く青みがあるので水面とみなされ、映り込みの
+  // 乱数で空が映ったり映らなかったりして点滅した
+  let wpos = fr.camPos.xyz + i.rel;
+  let wr = length(wpos);
+  let sl = wpos.z / wr;
+  let hEll = wr - 6378137.0 * (1.0 - 0.00335281 * sl * sl);
+  let gn = normalize(cross(dpdx(i.rel), dpdy(i.rel)));
+  let gflat = smoothstep(0.97, 0.995, abs(dot(gn, wpos / wr)));
+  let gw = smoothstep(-0.02, 0.03, rgb.b - rgb.r) * (1.0 - smoothstep(0.25, 0.4, lum))
+         * (1.0 - smoothstep(0.03, 0.08, rgb.g - rgb.b)) * (1.0 - smoothstep(0.3, 0.6, bm))
+         * gflat * (1.0 - smoothstep(60.0, 120.0, hEll));
+  let lin = pow(rgb, vec3f(2.2)) * mix(vec3f(1.0), 0.3 * vec3f(0.5, 0.62, 0.95), ${f4(DUSK_K)}) * (1.0 - 0.7 * gw);
   let cell = floor(i.uv * 2048.0);
   let r = fract(sin(dot(cell, vec2f(12.9898, 78.233))) * 43758.5453);
   let dens = bm * bm;
@@ -338,7 +380,7 @@ fn yuv(y: f32, c0: vec2f) -> vec3f {
   let fine = 1.0 - smoothstep(0.5, 1.5, max(fq.x, fq.y));
   // 近くは Flyover の街明かりがあり、届く前の地面が光の面に見えるので、カメラから 3〜8 km より遠い所だけ
   let glow = vec3f(1.0, 0.78, 0.5) * mix(dens * 0.008, pt * 0.09, fine) * 2.0 * smoothstep(3000.0, 8000.0, length(i.rel));
-  return vec4f(atmoApplyLin(lin + glow + towerGlow(i.rel) * ${NIGHT_GAIN}, i.at, i.as_ + NIGHT_HAZE * (1.0 - i.at)), 1.0);` : ''}
+  return vec4f(atmoApplyLin(lin + (glow + towerGlow(i.rel) * ${NIGHT_GAIN}) * ${f4(DUSK_K)}, i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0 - gw);` : ''}
   return vec4f(atmoApply(cloudShade(rgb, 1.0, cloudShadow(i.rel)), i.at, i.as_), 1.0);
 }`;
 // 水面（WATER のとき）。Apple の日の当たり方の画像は水面ではタイルの区画ごとにばらばらな灰色で、日かげを取り除くと
@@ -610,6 +652,8 @@ fn lightLin(c: vec3f, lit0: f32, n: vec3f) -> vec3f {
       shadeDiv = mix(shade, litDiv, t);
     }
   }
+  // 夜は割る値を 0.35 より小さくしない（夜の弱い光で、日かげの JPEG のノイズや色むらが浮き出ないよう）
+  ${NIGHT ? 'shadeDiv = max(shadeDiv, vec3f(0.35));' : ''}
   let albedo = pow(c, vec3f(2.2)) / mix(shadeDiv, litDiv, lit);
   let sunE = normalize(east * ${f4(sunENU[0])} + north * ${f4(sunENU[1])} + up * ${f4(sunENU[2])});
   let sky = 0.65 + 0.35 * dot(n, up);
@@ -617,7 +661,7 @@ fn lightLin(c: vec3f, lit0: f32, n: vec3f) -> vec3f {
   return albedo * L;
 }
 fn lightRgb(c: vec3f, lit: f32, n: vec3f) -> vec3f { return linearToSrgb(lightLin(c, lit, n)); }
-${WATER ? WATER_WGSL : 'fn waterLin(land: vec3f, photo: vec3f, area: vec4f, road: vec4f, n: vec3f, rel: vec3f, local: vec3f, fp: f32, shadow: f32) -> vec3f { return land; }'}
+${WATER ? WATER_WGSL : (NIGHT ? WATER_WGSL.slice(0, WATER_WGSL.indexOf('fn waterLin(')) : '') + 'fn waterLin(land: vec3f, photo: vec3f, area: vec4f, road: vec4f, n: vec3f, rel: vec3f, local: vec3f, fp: f32, shadow: f32) -> vec3f { return land; }'}
 // メッシュの日の当たり方。植物の色の所（青より赤や緑が強い。緑の木も紅葉も）は、日かげとみなさない。新しい Flyover の
 // 森の地面のメッシュは、上から撮った木の写真で、木の陰で多くが日かげになっている。そのまま日かげを取り除くと 6〜10 倍に
 // 明るくなり、その上に描く木（スプラット）より明るく浮いて見えた。日かげの壁や道は空の光で青っぽく写るので、0 のまま
@@ -793,23 +837,73 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let water = (1.0 - smoothstep(0.15, 0.35, gloss)) * smoothstep(0.0, 0.04, tint);
     streetK = flatK * (1.0 - smoothstep(4.0, 8.0, hg)) * (1.0 - veg) * (1.0 - water);
   }
+  // 道路の向き（osm.py の direction）。2 倍の角度から向き θ（画像の座標。下が南）に戻す。交差点などで向きが混ざって
+  // 長さが短い所と、画像のない所（向きなし）は dirOk が 0。rightW は θ の向きに進んで右、latv は横切る位置（右の端が 1。
+  // 車が左側を走る国は左右を逆にしてある）、hw は幅の半分 [m]（道路の画像の種類の明るさから。osm.py の ROADS の幅）
+  let dv = textureSampleLevel(dirTex, samp, tileUV(local), blurLod(fp));   // 近くはいちばん細かい段（道路の端の位置がぼけないよう）
+  let c2s2 = dv.xy * 2.0 - 1.0;
+  let dirOk = smoothstep(0.35, 0.7, length(c2s2));
+  var th = atan2(c2s2.y, c2s2.x) * 0.5;
+  if (th <= -0.7854) { th += 3.14159265; }   // -45°〜135°（osm.py と同じ。切れ目を斜めに）
+  let dW = east * cos(th) - north * sin(th);
+  let rightW = cross(dW, up);
+  let latv = dv.z * 2.0 - 1.0;
+  let rx = road.x * 255.0;
+  let hw = 0.5 * select(select(select(select(mix(4.0, 6.0, clamp((rx - 100.0) / 60.0, 0.0, 1.0)),
+                                             mix(6.0, 9.0, (rx - 160.0) / 30.0), rx > 160.0),
+                                      mix(9.0, 12.0, (rx - 190.0) / 25.0), rx > 190.0),
+                               mix(12.0, 16.0, (rx - 215.0) / 25.0), rx > 215.0),
+                        mix(16.0, 21.0, (rx - 240.0) / 15.0), rx > 240.0);
   if (streetK > 0.0) {
     // 路面の照り返しは控えめに（上空からは、道路は帯ではなく街灯の点の連なりに見える）。幹線は橙と白の街灯が半々
     let jxS = vec2f(dot(dpx, east), dot(dpx, north));
     let jyS = vec2f(dot(dpy, east), dot(dpy, north));
     let glow = mix(vec3f(0.95, 0.9, 0.8) * 0.005, vec3f(1.0, 0.62, 0.3) * 0.012, major);
-    add += (sparkles(vec2f(e, nn), jxS, jyS, mix(70.0, 50.0, major), mix(0.18, 0.3, major) * (1.0 + 0.8 * shop), true, mix(0.45, 0.6, major)) + glow) * streetK * bright;
-    // 高速道路・国道（いちばん明るい道路）には車の光。道路の向きは、ぼかした道路の画像の傾き（道路の真ん中に向かう）に直角。
-    // 真ん中の両側で傾きが逆なので、左右で逆向きに流れる。カメラから遠ざかる車は赤い尾灯、近づく車は白い前照灯
+    // 道路沿いに並ぶ街灯（向きが分かり、1 画素が 2〜6 m より近い所）: 道路の両端（幅の半分の 8〜9 割の所）に、幹線は
+    // 28 m、細い道は 34 m ごと（両側で半分ずらす。幅 10 m より狭い道は片側だけ）。点の大きさは 1 画素ほど（近くでは
+    // 0.5 m）。真下の路面に半径 6 m ほどの光だまり（道路を横切る向きに少し長く。広くすると、となりどうしがつながって道路が帯になった）。遠くは今までどおりの散らした粒
+    let rowK = dirOk * (1.0 - smoothstep(2.0, 6.0, fp));
+    var rowL = vec3f(0.0);
+    if (rowK > 0.0) {
+      let wide = hw > 5.0;
+      let spacing = mix(34.0, 28.0, major);
+      let sideS = select(-1.0, 1.0, latv >= 0.0);
+      let along = dot(p, dW) + select(0.0, spacing * 0.5, sideS < 0.0);
+      let k = floor(along / spacing + 0.5);
+      let ds = along - k * spacing;
+      let dl = (abs(latv) - select(0.9, 0.82, wide)) * hw;
+      let onSide = select(0.0, 1.0, wide || sideS > 0.0);
+      let lamp = 1.0 - smoothstep(0.8, 1.6, length(vec2f(ds, dl)) / max(fp, 0.35));
+      let hk = nightHash(vec3f(k, sideS, floor(dot(p, rightW) / 200.0)));
+      let lcol = select(vec3f(0.9, 0.93, 1.0), vec3f(1.0, 0.55, 0.2), hk < mix(0.45, 0.6, major));
+      let pool = exp(-(ds * ds + dl * dl * 0.6) / 40.0);
+      rowL = lcol * (lamp * 2.2 + pool * 0.14) * onSide;
+    }
+    add += (sparkles(vec2f(e, nn), jxS, jyS, mix(70.0, 50.0, major), mix(0.18, 0.3, major) * (1.0 + 0.8 * shop), true, mix(0.45, 0.6, major)) * (1.0 - 0.75 * rowK)
+            + glow + rowL * rowK) * streetK * bright;
+    // 高速道路・国道（いちばん明るい道路）には車の光。道路の向きの画像があれば、横切る位置の右の側は θ の向き、左の側は
+    // 逆向きに流れる（車が左側を走る国は画像で左右を逆にしてある）。なければ、ぼかした道路の画像の傾き（道路の真ん中に
+    // 向かう）に直角（真ん中の両側で傾きが逆なので、左右で逆向き）。カメラから遠ざかる車は赤い尾灯、近づく車は白い前照灯
     let cars = smoothstep(0.93, 0.98, road.x) * streetK * ${f4(NIGHT_T.traffic)};
     if (cars > 0.0) {
-      let g = roadGrad(local);
-      if (length(g) > 1e-3) {
-        let gn = normalize(g);
-        let ax = east * -gn.y + north * gn.x;           // 流れる向き
-        let cx = east * gn.x + north * gn.y;            // 道路を横切る向き
-        let q = vec2f(dot(p, cx), dot(p, ax) - 14.0 * fr.ngrid.w);   // 時速 50 km ほど
-        let away = dot(ax, rel) > 0.0;
+      var ax = vec3f(0.0);
+      var cx = vec3f(0.0);
+      var sgn = 1.0;
+      if (dirOk > 0.5) {
+        sgn = select(-1.0, 1.0, latv >= 0.0);
+        ax = dW;
+        cx = rightW;
+      } else {
+        let g = roadGrad(local);
+        if (length(g) > 1e-3) {
+          let gn = normalize(g);
+          ax = east * -gn.y + north * gn.x;
+          cx = east * gn.x + north * gn.y;
+        }
+      }
+      if (length(ax) > 0.5) {
+        let q = vec2f(dot(p, cx), dot(p, ax) - sgn * 14.0 * fr.ngrid.w);   // 時速 50 km ほど
+        let away = dot(ax * sgn, rel) > 0.0;
         add += sparkles(q, vec2f(dot(dpx, cx), dot(dpx, ax)), vec2f(dot(dpy, cx), dot(dpy, ax)), 50.0, 0.5, true, select(-2.0, -3.0, away)) * cars;
       }
     }
@@ -823,7 +917,12 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
   }
 
   // ---- 水面（OpenStreetMap の水面。高架（橋）を除く）
-  let water = smoothstep(0.3, 0.7, area.x) * (1.0 - smoothstep(0.2, 0.5, road.y)) * smoothstep(0.85, 0.95, upness)
+  // 詳しさの違うタイルの境では水面の高さが少し違い、縁から水面の下へ垂れた面がある。昼（waterLin）と同じく、水面の画像の
+  // 内側で海抜 -1〜-2 m より低い所は、垂直の面も水面とする（夜の水面から漏れて、水面を横切る暗い線と、映り込みの切れ目になった）
+  let stepW = smoothstep(0.6, 0.9, area.x) * (1.0 - smoothstep(-2.0, -1.0, seaH));
+  // 高架（橋）の範囲は、海抜 6〜10 m より高い所（橋の桁）だけを除く（前は範囲ごと除いて、橋の真下の水面が水面にならず、
+  // 水面を横切る帯になって映り込みも切れた）
+  let water = smoothstep(0.3, 0.7, area.x) * (1.0 - smoothstep(0.2, 0.5, road.y) * smoothstep(6.0, 10.0, seaH)) * max(smoothstep(0.85, 0.95, upness), stepW)
             * (1.0 - smoothstep(4.0 + fp, 8.0 + 2.0 * fp, hg)) * select(0.0, 1.0, hasRoad);
   // ---- まわりの明かりの照り返し: 道路・投光器・商業地・駅・競技場の画像をぼかしたもの（25〜35 m）を明かりの地図にして、
   // 近くの面（地面と、低い所の壁）を照らす。写真の色を反射の強さとみなす。高いほど弱い（10 m で 1/e）
@@ -832,17 +931,8 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
   let spillCol = vec3f(1.0, 0.72, 0.42) * (rb.x * 0.02 + ab.y * 0.06 * ${f4(NIGHT_T.shop)}) + vec3f(1.0, 0.55, 0.2) * rb.z * 0.08
                + vec3f(0.85, 0.9, 1.0) * (smoothstep(0.6, 1.0, ab.z) * 0.06 + smoothstep(0.5, 0.9, ab.w) * 0.12 * ${f4(NIGHT_T.stadium)});
   add += pow(photo, vec3f(2.2)) * spillCol * exp(-max(hg, 0.0) / 10.0) * select(0.0, 1.0, hasRoad) * (1.0 - water) * (1.0 - underBridge) * 1.5;
-  // ---- 水面に映る明かり: 岸の明かり（60 m ほどにぼかした道路と商業地）の、さざ波でちぎれた映り込み。水面を、カメラに
-  // 向かう向きに長い 0.8 m x 5 m の区画に分け、区画ごとの乱数の 4 乗（まれに明るい）で明るさを決める（遠くでは平均）
-  if (water > 0.0) {
-    let fwd = normalize(rel - up * dot(rel, up) + east * 1e-3);
-    let rt = cross(fwd, up);
-    let cell = floor(vec2f(dot(p, rt) / 0.8, dot(p, fwd) / 5.0));
-    let g = nightHash(vec3f(cell, 41.0));
-    let glint = mix(g * g * g * g * 3.0, 0.12, smoothstep(0.3, 1.5, fp));
-    let shore = clamp(roadLod(local, 60.0).x * 2.0 + areaLod(local, 60.0).y, 0.0, 1.0);
-    add += vec3f(1.0, 0.75, 0.45) * shore * glint * 0.03 * water;
-  }
+  // ---- 水面に映る明かり: 水面の割合をアルファに入れて、描いたあとに画面の上で探す（gpu-reflect.js）
+  nightWater = water;
   let wallA = 1.0 - smoothstep(0.3, 0.6, upness);
   // ---- 繁華街の店先とネオン（OpenStreetMap の商業地の壁）。地上 1 階（0.5〜4.5 m）は 8 m ごとに明るさと色を変えた店の明かり
   // （3 割はネオンの色）。3〜30 m の壁には、3 m x 4 m の区画の 8% に色の看板
@@ -876,7 +966,9 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
   let sp = area.w;
   let litS = step(nightHash(vec3f(floor(e / 300.0), floor(nn / 300.0), 83.0)), mix(0.35, 0.7, smoothstep(0.7, 0.95, sp)));
   // 光そのものではなく、白い照明で写真の色（芝の緑、土の色）を照らす
-  add += pow(photo, vec3f(2.2)) * vec3f(0.95, 1.0, 1.0) * 1.5 * ${f4(NIGHT_T.stadium)} * smoothstep(0.85, 0.95, upness) * smoothstep(0.5, 0.6, sp) * litS
+  // 色は半分ほど灰色に寄せ、強さを 0.9 に（人工芝やコートの青緑が、夜景の中で鮮やかに光りすぎた）
+  let pl = pow(photo, vec3f(2.2));
+  add += mix(vec3f(dot(pl, vec3f(0.2126, 0.7152, 0.0722))), pl, 0.5) * vec3f(1.0, 0.98, 0.94) * 0.9 * ${f4(NIGHT_T.stadium)} * smoothstep(0.85, 0.95, upness) * smoothstep(0.5, 0.6, sp) * litS
        * (1.0 - smoothstep(10.0 + 2.0 * fp, 16.0 + 3.0 * fp, hg));
   // ---- 高いビル（タイルの地面から 90 m 以上）の頂のライトアップ: 4 割のビル（50 m の区画ごと）の屋上を色の光で照らし、
   // 80 m より上の壁を下から淡く照らす（粗いタイルは地面の高さがずれやすいので、幅 1.3 km より大きいタイルには付けない）
@@ -886,10 +978,39 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     win += ccol * 0.04 * smoothstep(0.9, 0.97, upness) * smoothstep(85.0, 100.0, hg);
     win += ccol * 0.05 * wallA * smoothstep(80.0, 160.0, hg);
   }
+  // ---- 橋のライトアップ: 高架の道路（30 m ほどにぼかした道路の画像の緑）が水面（同じくぼかした範囲の画像）の上を通る所の、
+  // 海抜 6〜12 m より上の面（橋の塔・ケーブル・桁）を、暖かい白の投光で照らす。立っている面（塔とケーブル）を強く、路面は
+  // 弱く。写真の色を反射の強さとして、少しだけ光そのものも足す（前は 600 m の区画ごとに色を変えて、長い橋の途中で色が
+  // 変わり、強さ 1 では日なたの白い塔が白く飛んだ）
+  let bridgeL = smoothstep(0.15, 0.4, roadLod(local, 30.0).y) * smoothstep(0.3, 0.7, areaLod(local, 30.0).x)
+              * smoothstep(6.0, 12.0, seaH) * select(0.0, 1.0, hasRoad);
+  if (bridgeL > 0.0) {
+    let bcol = vec3f(1.0, 0.93, 0.82);
+    win += (pow(photo, vec3f(2.2)) * 0.45 + 0.006) * bcol * bridgeL * mix(1.0, 0.3, smoothstep(0.85, 0.95, upness));
+  }
+  // ---- 航空障害灯: タイルの地面から 60 m より高い屋根に、40 m の区画の 6 割に 1 つ（15 m の区画の半分では、1 棟に 5〜15 個も
+  // 並んだ）、赤い光の点を置き（区画の中の乱数の
+  // 位置。そこが高い屋根でなければ出ない）、1.5 秒ほどでゆっくり明滅させる（区画ごとに時をずらす）。点の大きさは画面で
+  // 決める（2 画素ほど。近くでは 1.5 m）。粗いタイル（幅 1.3 km より大きい）は地面の高さがずれやすいので付けない
+  if (u.p.z <= 1300.0 && hg > 60.0 && upness > 0.85) {
+    let ac = floor(vec2f(e, nn) / 40.0);
+    if (nightHash(vec3f(ac, 97.0)) < 0.6) {
+      let ctr = (ac + 0.2 + 0.6 * vec2f(nightHash(vec3f(ac, 101.0)), nightHash(vec3f(ac, 103.0)))) * 40.0;
+      let dd = vec2f(e, nn) - ctr;
+      let det = jE.x * jN.y - jN.x * jE.y;
+      let pix = vec2f(jN.y * dd.x - jN.x * dd.y, jE.x * dd.y - jE.y * dd.x) / select(det, 1e-6, abs(det) < 1e-6);
+      let dotk = max(1.0 - smoothstep(1.2, 2.2, length(pix)), 1.0 - smoothstep(1.0, 1.5, length(dd)));   // 2 画素か 1.5 m の大きいほう
+      let ph = nightHash(vec3f(ac, 107.0));
+      let blink = 0.25 + 0.75 * pow(0.5 + 0.5 * sin((fr.ngrid.w / 1.6 + ph) * 6.2832), 3.0);
+      win += vec3f(1.0, 0.04, 0.02) * dotk * blink * 4.0;
+    }
+  }
   let wall = wallA;
   if (wall * glass > 0.0) {
     let fl = floor(gy);
-    let bld = vec3f(floor(e / 30.0), floor(nn / 30.0), 0.0);
+    // ビル（つく割合と色をそろえる単位）: 地球の座標の 45 m 角の区画（前は 30 m）。面の向きで分けると、45° 向きの壁では
+    // 三角形ごとに向きの丸めが隣へ跳び、三角形 1 枚ずつ明るさの違うパッチになったので、向きは使わない
+    let bld = vec3f(floor(e / 45.0), floor(nn / 45.0), 0.0);
     let b1 = nightHash(bld + vec3f(0.0, 0.0, 11.0));
     let b2 = nightHash(bld + vec3f(0.0, 0.0, 23.0));
     let run = vec3f(fl, floor(e / 8.0), floor(nn / 8.0));
@@ -952,8 +1073,10 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
   // 遠くの明かりは弱く見える（かすみに加えて、1.5〜12 km で 80% まで）
   // 全体の明るさ（明かりは 2 倍、明かりのない面は 13% まで）
   // 明かりのない面は、紺色寄りの暗さに（GTA6 のプレイ映像の夜景は、影や壁が青みのある黒。色のない灰色だと、くすんで見えた）
-  return c * vec3f(0.5, 0.62, 0.95) * mix(1.0, 0.13, smoothstep(0.3, 3.0, fp)) * (1.0 - 0.7 * water) + (add * mix(1.0, 0.8, smoothstep(1500.0, 12000.0, length(rel)))
-         + win * mix(1.0, 0.85, smoothstep(1500.0, 12000.0, length(rel)))) * ${NIGHT_GAIN} + towerGlow(rel) * ${NIGHT_GAIN};
+  // 夕暮れは、明かりのない面の暗さと明かりを、明かりのつき具合（DUSK_K）で弱める
+  return c * mix(vec3f(1.0), vec3f(0.5, 0.62, 0.95) * mix(1.0, 0.13, smoothstep(0.3, 3.0, fp)), ${f4(DUSK_K)}) * (1.0 - 0.7 * water)
+         + ((add * mix(1.0, 0.8, smoothstep(1500.0, 12000.0, length(rel)))
+         + win * mix(1.0, 0.85, smoothstep(1500.0, 12000.0, length(rel)))) * ${NIGHT_GAIN} + towerGlow(rel) * ${NIGHT_GAIN}) * ${f4(DUSK_K)};
 }`;
 // 季節の色（今のビューアの seasonTint を WGSL に）。色は線形の値で受け取って返す。pw は地球の座標での位置
 const SEASON_WGSL = season === undefined ? 'fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f { return lin; }' : /* wgsl */`
@@ -1007,7 +1130,7 @@ fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f {
 const FLY_WGSL = /* wgsl */`${ATMO_WGSL}
 // p: (1 刻みの長さ, 4 分の 1 の切り出し, タイルの幅 [m], 道路の画像があれば 1)。east, north: タイルの中心の東と北。off: 中心から見たタイルの地面の
 // 中心（切り出し用）。rc: 中心（カメラを原点に）と、w にタイルの中心のジオイド高 [m]（水面の海抜用。WATER のときだけ）。sun0: 撮ったときの太陽（東・北・上、w が 1 なら分かっている）
-struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: vec4f, sun0: vec4f };
+struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: vec4f, sun0: vec4f, gnd: array<vec4f, 4> };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var tex: texture_2d<f32>;      // RGBA の写真か、HEVC の写真の明るさ（Y）
@@ -1015,6 +1138,7 @@ struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: ve
 @group(0) @binding(4) var shadeTex: texture_2d<f32>; // 撮ったときの日の当たり方（?light= のときだけ。ほかは白）。夜は緑がガラスの地図
 @group(0) @binding(5) var roadTex: texture_2d<f32>;  // 夜景: タイルの範囲を上から見た道路（赤: 道路、緑: 高架、青: 投光器の範囲、アルファ: 夜の明るさ。osm.py）
 @group(0) @binding(6) var areaTex: texture_2d<f32>;
+@group(0) @binding(9) var dirTex: texture_2d<f32>;   // 夜景: 道路の向き（osm.py の direction。赤と緑が 2 倍の角度、青が横切る位置）
 @group(0) @binding(7) var waveTex: texture_3d<f32>;   // 水面の波の傾き（WATER のとき。makeWaveData）
 @group(0) @binding(8) var waveSamp: sampler;          // くり返して引く（時間の向きも）  // 夜景: 範囲（赤: 水面、緑: 商業地、青: 線路と駅、アルファ: 競技場。osm.py の areas）
 @group(1) @binding(7) var sunShadowTex: texture_depth_2d;      // 建物の影の地図（SHADOWS のとき。ほかは 1 画素）
@@ -1024,6 +1148,8 @@ var<private> sunVis: f32 = 1.0;
 // lightLin の localShade 用: 写真の uv と、写真の形（0: 使わない（木・水面）、1: RGB、2: HEVC の明るさ）。描く関数の初めに決める
 var<private> shUV: vec2f = vec2f(0.0);
 var<private> shMode: u32 = 0u;
+// 夜の水面の割合（nightAdd が決め、画素のアルファに 1 - これを入れる。gpu-reflect.js が映り込みを足す）
+var<private> nightWater: f32 = 0.0;
 // 建物の影: 太陽から見た正射影の深さの地図（fr.sunVP）と比べる。自分の影の縞（特に低い夕日で斜めに当たる地面）を防ぐ補正は 3 つ:
 // 1. 面の向きにずらす: 1 画素 x (0.5 + 1.5 x 光と面のなす角の正弦)。光が斜めに当たる面ほど大きく
 // 2. 受ける面の傾き: 半画素ずつずらした 4 点（線形の比較で 2 x 2 ずつ）を比べるとき、受ける面をその点まで延ばした深さと比べる
@@ -1068,8 +1194,18 @@ fn linearToSrgb(c: vec3f) -> vec3f { return select(1.055 * pow(c, vec3f(1.0 / 2.
 ${LIGHT_WGSL}
 ${NIGHT_WGSL}
 ${SEASON_WGSL}
-// タイルの地面からの高さ [m]。u.off はタイルの中心の真下の楕円体高 0 m の点、u.off.w はそこから地面までの高さ（lowGround）
-fn groundHeight(local: vec3f) -> f32 { return dot(local - u.off.xyz, cross(u.east.xyz, u.north.xyz)) - u.off.w; }
+// タイルの地面からの高さ [m]。u.off はタイルの中心の真下の楕円体高 0 m の点。地面の高さ（そこから）は、タイルを 4 x 4 に
+// 分けた区画ごとの値（u.gnd。行が北から南、列が西から東。lowGround）を、区画の真ん中の間で線形に補う（坂の街で、
+// 高い所の道路や 1 階が地面より高いとみなされ、街灯や店の明かりが消えないよう）
+fn groundHeight(local: vec3f) -> f32 {
+  let d = local - u.off.xyz;
+  let g = clamp(vec2f(0.5 + dot(d, u.east.xyz) / u.p.z, 0.5 - dot(d, u.north.xyz) / u.p.z) * 4.0 - 0.5, vec2f(0.0), vec2f(3.0));
+  let i = min(vec2u(floor(g)), vec2u(2u));
+  let f = g - vec2f(i);
+  let r0 = mix(u.gnd[i.y][i.x], u.gnd[i.y][i.x + 1u], f.x);
+  let r1 = mix(u.gnd[i.y + 1u][i.x], u.gnd[i.y + 1u][i.x + 1u], f.x);
+  return dot(d, cross(u.east.xyz, u.north.xyz)) - mix(r0, r1, f.y);
+}
 // 夜景の道路の画像を、上から見た位置で引く（タイルは u.p.z [m] 四方で、北が上）。条件分岐の外で呼ぶ
 fn tileUV(local: vec3f) -> vec2f {
   let d = local - u.off.xyz;
@@ -1154,7 +1290,7 @@ fn normalOf(rel: vec3f) -> vec3f {
   let road = ${NIGHT || WATER ? 'roadAt(i.local)' : 'vec4f(0.0)'};
   let area = ${NIGHT || WATER ? 'areaAt(i.local)' : 'vec4f(0.0)'};
   ${CLIPD ? '' : 'if (clipped(i.local)) { discard; }'}
-  ${light ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),base, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + NIGHT_HAZE * (1.0 - i.at)), 1.0);'
+  ${light ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),base, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0 - nightWater);'
           : 'return vec4f(atmoApply(cloudShade(base, sh.r, cloudShadow(i.rel)), i.at, i.as_), 1.0);'}
 }
 // HEVC の写真。BT.601 のフルレンジ（hevc.js を見よ）
@@ -1170,7 +1306,7 @@ fn normalOf(rel: vec3f) -> vec3f {
   let area = ${NIGHT || WATER ? 'areaAt(i.local)' : 'vec4f(0.0)'};
   ${CLIPD ? '' : 'if (clipped(i.local)) { discard; }'}
   let rgb = clamp(vec3f(y + 1.402 * c.y, y - 0.344136 * c.x - 0.714136 * c.y, y + 1.772 * c.x), vec3f(0.0), vec3f(1.0));
-  ${light ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),rgb, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + NIGHT_HAZE * (1.0 - i.at)), 1.0);'
+  ${light ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),rgb, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0 - nightWater);'
           : 'return vec4f(atmoApply(cloudShade(rgb, sh.r, cloudShadow(i.rel)), i.at, i.as_), 1.0);'}
 }
 // スプラット: 頂点の色は線形の値。不透明度の下位 6 ビットが撮ったときの日の当たり方。
@@ -1198,7 +1334,7 @@ fn oitWeight(a: f32, fz: f32) -> f32 {
   ${LANDMARKS.map(([lat, lon, h0]) => { const b = ecef(lat * RAD, lon * RAD, h0); return `win *= smoothstep(130.0, 150.0, dot(world - ${v3w(b)}, ${v3w(norm(b))}));`; }).join(' ')}
   let rgb = atmoApplyLin(pow(cloudShade(lightRgb(linearToSrgb(lin), lit, n), lit, cloudShadow(i.rel)), vec3f(2.2))
                          + win * ${NIGHT_GAIN} * clamp(0.15 + 6.0 * dot(lin, vec3f(0.2126, 0.7152, 0.0722)), 0.15, 1.5),   // 鉄骨の色の明るさで濃淡（平らな橙の板にならないよう）
-                         i.at, i.as_ + NIGHT_HAZE * (1.0 - i.at));`
+                         i.at, i.as_ + nightHaze() * (1.0 - i.at));`
           : 'let rgb = atmoApply(cloudShade(lightRgb(linearToSrgb(lin), lit, n), lit, cloudShadow(i.rel)), i.at, i.as_);'}
   let a = i.color.a * t.a;
   let w = oitWeight(a, i.pos.z);
@@ -1265,12 +1401,13 @@ const groundLayout = device.createBindGroupLayout({ entries: [uniformEntry,
 const flyLayout = device.createBindGroupLayout({ entries: [uniformEntry,
   { binding: 1, visibility: FR, sampler: {} }, { binding: 2, visibility: FR, texture: {} }, { binding: 3, visibility: FR, texture: {} },
   { binding: 4, visibility: FR, texture: {} }, { binding: 5, visibility: FR, texture: {} }, { binding: 6, visibility: FR, texture: {} },
-  { binding: 7, visibility: FR, texture: { viewDimension: '3d' } }, { binding: 8, visibility: FR, sampler: {} }] });
-// 水面の波の画像（WATER でなければ 1 画素の空のもの）
+  { binding: 7, visibility: FR, texture: { viewDimension: '3d' } }, { binding: 8, visibility: FR, sampler: {} },
+  { binding: 9, visibility: FR, texture: {} }] });
+// 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）
 const waveTex = (() => {
-  const [w, h, d] = WATER ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
+  const [w, h, d] = WATER || NIGHT ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
   const tex = device.createTexture({ size: [w, h, d], dimension: '3d', format: 'rg8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-  const data = WATER ? makeWaveData() : new Int8Array(2);
+  const data = WATER || NIGHT ? makeWaveData() : new Int8Array(2);
   device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 2, rowsPerImage: h }, [w, h, d]);
   return tex;
 })();
@@ -1540,7 +1677,7 @@ const sunShadowLayout = device.createBindGroupLayout({ entries: [{ binding: 0, v
 const sunShadowGroup = device.createBindGroup({ layout: sunShadowLayout, entries: [{ binding: 0, resource: { buffer: sunShadowVP } }] });
 const sunShadowPipe = !SHADOWS ? null : await (() => {
   const module = device.createShaderModule({ code: (CLIPD ? 'enable clip_distances;\n' : '') + /* wgsl */`
-struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: vec4f, sun0: vec4f };
+struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: vec4f, sun0: vec4f, gnd: array<vec4f, 4> };   // FLY_WGSL と同じ
 @group(0) @binding(0) var<uniform> u: U;
 @group(1) @binding(0) var<uniform> lvp: mat4x4f;
 struct V { @builtin(position) pos: vec4f, @location(0) local: vec3f${CLIPD ? ', @builtin(clip_distances) clip: array<f32, 2>' : ''} };
@@ -1936,6 +2073,7 @@ const tex1 = (fmt, data) => {
 };
 const noRoad = tex1('rgba8unorm', [0, 0, 0, 0]);    // 道路の画像がないとき
 const noArea = tex1('rgba8unorm', [0, 0, 0, 255]);  // 範囲の画像がないとき（アルファは 255 から競技場を引いたもの）
+const noDir = tex1('rgba8unorm', [128, 128, 128, 255]);  // 道路の向きの画像がないとき（向きなし）
 const noLight = tex1('r8unorm', [0, 0, 0, 0]);       // 夜の明るさがないとき（昼、北極と南極のふた）
 const white = tex1('rgba8unorm', [255, 255, 255, 255]), whiteR = tex1(NIGHT ? 'rg8unorm' : 'r8unorm', [255, 255, 0, 0]);   // 夜は緑も白（ガラスなし）
 
@@ -2059,7 +2197,7 @@ function frameData(vp, pickM) {
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
   // 見るときは頂点が少ない）
   const far = h < 30 ? Math.sqrt(h * 1000 * (2 * 6371000 + h * 1000)) + 200000 : 0;
-  f.set([...mul(up, 6360 + h), mode, ...sun, far, ...ATMO.balance, ATMO.exposure * (light === LIGHTS.night ? 0.15 : 1), ATMO.aerial, ATMO.aerialNear, ATMO.aerialKm, ATMO.grey]);
+  f.set([...mul(up, 6360 + h), mode, ...sun, far, ...ATMO.balance, ATMO.exposure * (NIGHTLIKE ? 1 + (0.15 - 1) * DUSK_K : 1), ATMO.aerial, ATMO.aerialNear, ATMO.aerialKm, ATMO.grey]);
   f.set(mat4inv(vp), 16);
   f.set(pickM || IDENTITY, 32);
   f.set([...cam.pos, 0], 48);
@@ -2072,7 +2210,8 @@ function frameData(vp, pickM) {
   f.set([...sub(cam.pos, shadowAnchor()), 0], 68);
   // 建物の影の地図（prepare の sunShadowFit で決める。まだなければ、どこも地図の外になる行列）
   f.set(sunShadow.m || SHADOW_NONE, 72);
-  f.set([sunShadow.texel, 0, 0, 0], 88);
+  // sunP.y: カメラのまわりの夜の明るさ（cityGlow）、z: 雲の底を照らす街明かりの強さ（夜だけ）
+  f.set([sunShadow.texel, NIGHT ? cityGlow : 0, NIGHT ? CITY_CLOUD : 0, 0], 88);
   return f;
 }
 
@@ -2338,9 +2477,15 @@ function selectGround(vp, H, aspect) {
   for (const r of roots) want(r);
   for (const r of roots) visit(r);
   const dirC = cam.dir;
+  // カメラに近いものから（画面の中央から離れるほど、距離を最大 1.8 倍ほどに見て後回しに）。?loadorder=center で前の
+  // 画面の中央に近いものから
+  const groundKey = t => {
+    const v = sub(t.center, camPos), d = len(v), a = Math.acos(clamp(dot(v, dirC) / Math.max(d, 1e-6), -1, 1));
+    return LOAD_CENTER ? -Math.cos(a) : d * (1 + a);
+  };
   wantLoad.sort((a, b) => {
     if ((a.z === 1) !== (b.z === 1)) return a.z === 1 ? -1 : 1;
-    return dot(norm(sub(b.center, camPos)), dirC) - dot(norm(sub(a.center, camPos)), dirC);
+    return groundKey(a) - groundKey(b);
   });
   for (const t of wantLoad) { if (active >= MAX_ACTIVE) break; if (t.state === 'none') load(t); }
   for (const t of parents) draw.push({ t, rect: FULL, fallback: true });
@@ -2558,6 +2703,9 @@ async function flyLoad(t) {
   // 夜景の道路の画像（OpenStreetMap。取れなければ、道路は写真と高さから見当をつける）
   const roadsP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 1)}/api/roads/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
     .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
+  // 夜景の道路の向きの画像（車の流れと街灯の列）
+  const dirsP = NIGHT ? fetch(`${hostBase(t.x + t.y + 3)}/api/roaddir/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
+    .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
   // 夜景の範囲の画像（水面・商業地・線路・競技場）
   const areasP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 2)}/api/areas/${t.z}/${t.x}/${t.y}.png?v=2`, { signal: ac.signal })
     .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
@@ -2610,7 +2758,7 @@ async function flyLoad(t) {
     }
     const images = await Promise.all((g.images || []).map((im, i) => need.has(i)
       ? decodeImage(view(im.bufferView), im.mimeType, false) : null));
-    uploads.push({ t, g, bin, frames, images, roads: roadsP && await roadsP, areas: areasP && await areasP });
+    uploads.push({ t, g, bin, frames, images, roads: roadsP && await roadsP, areas: areasP && await areasP, dirs: dirsP && await dirsP });
     queued = true;
     if (light) setSun0(t);
   } catch (e) {
@@ -2626,23 +2774,55 @@ async function flyLoad(t) {
 // 粗いタイルには、継ぎ目を隠すために地面の数十 m 下まで垂れ下がった縁（スカート）があるので、真ん中の高さより 30 m 以上低い頂点は除く。
 // t.ground は楕円体高 0 m の点なので、地形の高さはここで求める
 function lowGround(t, g, bin, center, step) {
-  const hs = [];
+  // 地面の高さ（t.ground から上へ）: タイル全体の値と、4 x 4 の区画ごとの値（坂の街用）。頂点の高さの低いほうから 2%
+  // （全体）、3%（区画）。区画は、頂点が少ないか大きな建物の屋根で埋まっていると高くなりすぎるので、隣の区画より 12 m
+  // 以上高くしない（区画は幅 40〜75 m。それより急な坂はない）。頂点がなければ全体の値
+  const hs = [], cells = Array.from({ length: 16 }, () => []);
   const base = dot(sub(center, t.ground), t.up);
+  const off = sub(t.ground, center), W = t.width;
   for (const p of g.meshes[0].primitives) {
     if (g.materials[p.material].alphaMode === 'BLEND') continue;          // 木（スプラット）は使わない
     const ac = g.accessors[p.attributes.POSITION], bv = g.bufferViews[ac.bufferView];
     const v = new Int16Array(bin.buffer, bin.byteOffset + (bv.byteOffset || 0) + (ac.byteOffset || 0), ac.count * 4);
-    const every = Math.max(1, Math.floor(ac.count / 4000));
-    for (let i = 0; i < ac.count; i += every) hs.push(base + step * (v[i * 4] * t.up[0] + v[i * 4 + 1] * t.up[1] + v[i * 4 + 2] * t.up[2]));
+    const every = Math.max(1, Math.floor(ac.count / 16000));
+    for (let i = 0; i < ac.count; i += every) {
+      const x = step * v[i * 4], y = step * v[i * 4 + 1], z = step * v[i * 4 + 2];
+      const h = base + x * t.up[0] + y * t.up[1] + z * t.up[2];
+      hs.push(h);
+      const dx = x - off[0], dy = y - off[1], dz = z - off[2];
+      const cu = Math.floor((0.5 + (dx * t.east[0] + dy * t.east[1] + dz * t.east[2]) / W) * 4);
+      const cv = Math.floor((0.5 - (dx * t.north[0] + dy * t.north[1] + dz * t.north[2]) / W) * 4);
+      if (cu >= 0 && cu < 4 && cv >= 0 && cv < 4) cells[cv * 4 + cu].push(h);
+    }
   }
-  if (!hs.length) return 0;
+  if (!hs.length) return { low: 0, grid: new Array(16).fill(0) };
   hs.sort((a, b) => a - b);
   const mid = hs[hs.length >> 1], ok = hs.filter(h => h > mid - 30);
-  return ok[Math.floor(ok.length * 0.02)];
+  const low = ok[Math.floor(ok.length * 0.02)];
+  const grid = cells.map(c => {
+    if (c.length < 30) return NaN;
+    c.sort((a, b) => a - b);
+    const m = c.filter(h => h > low - 15);
+    return m.length ? m[Math.floor(m.length * 0.03)] : NaN;
+  });
+  for (let k = 0; k < 16; k++) if (!Number.isFinite(grid[k])) grid[k] = Infinity;
+  for (let pass = 0; pass < 4; pass++) {
+    for (let k = 0; k < 16; k++) {
+      const r = k >> 2, c = k & 3;
+      let m = Infinity;
+      for (const [dr, dc] of [[0, 1], [0, -1], [1, 0], [-1, 0]]) {
+        const rr = r + dr, cc = c + dc;
+        if (rr >= 0 && rr < 4 && cc >= 0 && cc < 4) m = Math.min(m, grid[rr * 4 + cc]);
+      }
+      grid[k] = Math.min(grid[k], m + 12);
+    }
+  }
+  if (params.get('gnd') === '0') return { low, grid: new Array(16).fill(low) };   // 比べる用: タイル全体で 1 つ
+  return { low, grid: grid.map(x => Number.isFinite(x) ? x : low) };
 }
 // glb の形（flyover/glb.py の tile_glb）: 位置は int16 x 4（4 つ目は HEVC の材質の番号）で、ノードの translation（中心）と
 // scale（1 刻みの長さ）で戻す
-function upload({ t, g, bin, frames, images, roads, areas }) {
+function upload({ t, g, bin, frames, images, roads, areas, dirs }) {
   const node = g.nodes[0], center = node.translation, step = node.scale[0];
   const used = new Set();
   for (const p of g.meshes[0].primitives) {
@@ -2667,6 +2847,8 @@ function upload({ t, g, bin, frames, images, roads, areas }) {
   if (roadTex) texs.push(roadTex);
   const areaTex = areas ? bitmapTexture(areas, 'fly') : null;
   if (areaTex) texs.push(areaTex);
+  const dirTex = dirs ? bitmapTexture(dirs, 'fly') : null;
+  if (dirTex) texs.push(dirTex);
   const imgTex = images.map((b, i) => {
     if (!b) return null;
     const shadeOnly = g.materials.every(m => !(m.pbrMetallicRoughness && m.pbrMetallicRoughness.baseColorTexture
@@ -2690,11 +2872,11 @@ function upload({ t, g, bin, frames, images, roads, areas }) {
     if (!tex) continue;
     const shade = light && m.occlusionTexture ? imgTex[g.textures[m.occlusionTexture.index].source] : null;
     const bind = device.createBindGroup({ layout: flyLayout, entries: [
-      { binding: 0, resource: { buffer: uniformBuffer, size: 160 } }, { binding: 1, resource: samp },
+      { binding: 0, resource: { buffer: uniformBuffer, size: 224 } }, { binding: 1, resource: samp },
       { binding: 2, resource: tex.createView() }, { binding: 3, resource: (yuv ? yuv.uv : white).createView() },
       { binding: 4, resource: (shade || whiteR).createView() }, { binding: 5, resource: (roadTex || noRoad).createView() },
       { binding: 6, resource: (areaTex || noArea).createView() },
-      { binding: 7, resource: waveView }, { binding: 8, resource: waveSampler }] });
+      { binding: 7, resource: waveView }, { binding: 8, resource: waveSampler }, { binding: 9, resource: (dirTex || noDir).createView() }] });
     if (m.alphaMode === 'BLEND') prims.push({ splat: true, pos, uv, col: at(p.attributes.COLOR_0), count: pos.count, bind });
     else {
       const ix = at(p.indices);
@@ -2703,12 +2885,15 @@ function upload({ t, g, bin, frames, images, roads, areas }) {
   }
   const mid = add(center, mul([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2], step));
   flySphere.set(t.key, { c: mid, r: len(sub(hi, lo)) * step / 2 });
-  t.model = { buf: gbuf, texs, prims, center, step, off: sub(t.ground, center), low: NIGHT ? lowGround(t, g, bin, center, step) : 0,
+  t.model = { buf: gbuf, texs, prims, center, step, off: sub(t.ground, center), ground: NIGHT ? lowGround(t, g, bin, center, step) : { low: 0, grid: new Array(16).fill(0) },
     sea: WATER || NIGHT ? geoid(mercLat(t.y + 0.5, 2 ** t.z), (t.lonW + t.lonE) / 2) : 0,   // 水面の海抜用のジオイド高 [m]
     roads: !!roadTex };
   t.state = 'ready'; flyModels++;
-  t.usedAt = performance.now();     // 載せたばかりのものを、まだ描いていないからと同じコマで捨てない
+  t.usedAt = performance.now();
+  if (readyLog.length < 5000) readyLog.push([t.usedAt, len(sub(t.ground, cam.pos))]);   // 調べる用（GE.readyLog）     // 載せたばかりのものを、まだ描いていないからと同じコマで捨てない
 }
+// Flyover のタイルが描けるようになった時刻 [ms] とカメラからの距離 [m]（読む順を比べる用）
+const readyLog = [];
 function flyUnload(t) {
   t.model.buf.destroy(); t.model.texs.forEach(dropTexture);
   t.model = null; t.state = 'none'; flyModels--;
@@ -2727,7 +2912,11 @@ function selectFlyover(planes, cssH, aspect) {
     };
     const fromCenter = (t, d) => Math.max(0, Math.acos(clamp(dot(norm(sub(t.ground, cam.pos)), cam.dir), -1, 1)) - Math.atan(t.width * 0.71 / d));
     const want = (t, d) => {
-      t.wanted = fframe; t.wantedAt = now; t.pri = fromCenter(t, d);
+      // 読む順（読み込み、HEVC の展開、GPU に載せるのも同じ順）: カメラに近いものから。画面の中央から離れるほど
+      // 後回しに（中央からの角度 [rad] の分だけ距離を伸ばす）。前は中央からの角度だけで決めていて、斜めに見下ろすと、
+      // 中央の遠くのタイルが先で、画面の下の手前のタイルが後になった。?loadorder=center で前の順
+      t.wanted = fframe; t.wantedAt = now;
+      t.pri = LOAD_CENTER ? fromCenter(t, d) : d * (1 + fromCenter(t, d));
       if (t.state === 'failed' && now - t.failedAt > 15000) t.state = 'none';
       if (t.state === 'none') queue.push(t);
     };
@@ -2783,6 +2972,9 @@ function selectFlyover(planes, cssH, aspect) {
   }
   queue.sort((a, b) => a.pri - b.pri);
   for (const t of queue) { if (flyActive >= FLY_ACTIVE) break; flyLoad(t); }
+  // 描く順もカメラに近いものから（手前の建物の深さが先に入り、奥の隠れる所を早く捨てられる）
+  for (const o of out) o.d = len(sub(o.t.ground, cam.pos));
+  out.sort((a, b) => a.d - b.d);
   // 読みかけは、しばらく（4 秒）要らなかったら取りやめる（回している間に取りやめると、戻ったときに初めからになる）
   for (const t of flyLoading) if (now - t.wantedAt > 4000 && t.abort) t.abort.abort();
   // 捨てる: 描かなくなって KEEP_MS たったものと、MAX_MODELS を超えた分。止まっていると描かないので、残したものは
@@ -2883,7 +3075,7 @@ function prepare(W, H, cssH, force = false) {
   for (let i = 0; i < n; i++) { const o = sub(list[i].t.meshCenter, cam.pos), b = putMvp(i, o); uniformData.set(o, b + 16); uniformData.set(list[i].rect, b + 20); }
   for (let j = 0; j < nf; j++) {
     const { t, mask } = fly[j], md = t.model, o = sub(md.center, cam.pos), b = putMvp(n + j, o);
-    uniformData.set([md.step, mask, t.width, md.roads ? 1 : 0, ...t.east, 0, ...t.north, 0, ...md.off, md.low, ...o, md.sea, ...t.sun0], b + 16);
+    uniformData.set([md.step, mask, t.width, md.roads ? 1 : 0, ...t.east, 0, ...t.north, 0, ...md.off, md.ground.low, ...o, md.sea, ...t.sun0, ...md.ground.grid], b + 16);
   }
   if (n + nf) device.queue.writeBuffer(uniformBuffer, 0, uniformData, 0, (n + nf) * U_STRIDE / 4);
   sunShadowFit(fly, nf);
@@ -2955,8 +3147,19 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 // 波だけが動いている間（カメラは止まっている）は、元の大きさのまま MSAA を使わず 1 倍で描く（止まった画面を MSAA 4 倍で
 // 描き続けると、東京タワーのまわりの夕方で 1 コマ 50 ms ほどかかり、GPU が休めなかった）。テクスチャは初めて使うときに作る
 let animTex = null;
-const bloom = BLOOM ? makeBloom(device, format, light === LIGHTS.night) : null;
+const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, format) : null;
+// 夜の水面の映り込み（gpu-reflect.js）。?reflect=0 で使わない
+const reflectNight = NIGHT && params.get('reflect') !== '0'
+  ? makeReflect(device, format, WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'))) : null;
+const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
+// 映り込みのパスに渡す値（frameData と同じ区切りの点と時刻）
+function reflectU(frame, w, h) {
+  const grid = cam.pos.map(v => Math.round(v / 20000) * 20000);
+  return { vp: new Float32Array(frame.vp), ivp: new Float32Array(mat4inv(frame.vp)),
+    nup: [...norm(grid), NIGHT && TRAFFIC ? (performance.now() / 1000) % 600 : 0],
+    ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, strength: REFLECT_K };
+}
 // 光芒の太陽: 画面の位置 [u, v] と強さ。太陽が画面の外へ出るほど（画面の端から縦横の半分ほどで 0）、地平線の下 3° より低いほど弱め、
 // カメラの後ろなら 0
 function godraySun(vp) {
@@ -2986,7 +3189,7 @@ function resize() {
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
   // にじみを足すときは、いったんこの画像に描いてから画面に重ねる
-  sceneTex = bloom || godrays ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  sceneTex = bloom || godrays || reflectNight ? device.createTexture({ size: [W, H], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
   depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
@@ -3193,6 +3396,36 @@ function pickAsync(x, y) {
   });
 }
 
+// カメラのまわりの夜の明るさ（夜景のとき）: カメラのいる所のズーム 10 の夜の明るさのタイル（/api/lights/。Black Marble。
+// 1 画素 100 m ほど）を読み、カメラの位置のまわり半径 8 km ほどを重み付きで平均する（0〜1）。かすみの光（nightHaze）と、
+// 雲の底の照り返し（gpu-clouds.js）に使う。カメラが 1.5 km ほど動いたら読み直す
+let cityGlow = 0.6, cityKey = '';
+const CITY_CLOUD = num('cityCloud', 0.1);   // ?cityCloud= で強さ（0.5 では夕焼けのようになった）
+function updateCityGlow() {
+  if (!NIGHT) return;
+  const [lat, lon] = geodetic(cam.pos), n = 1 << 10;
+  const fx = (lon / RAD + 180) / 360 * n, fy = (1 - Math.asinh(Math.tan(lat)) / Math.PI) / 2 * n;
+  const x = Math.floor(fx), y = Math.floor(fy), px = (fx - x) * 256, py = (fy - y) * 256;
+  const key = `${x}/${y}/${Math.round(px / 12)}/${Math.round(py / 12)}`;
+  if (key === cityKey) return;
+  cityKey = key;
+  fetch(`/api/lights/10/${x}/${y}.png`).then(r => r.ok ? r.blob() : null).then(b => b && createImageBitmap(b)).then(bm => {
+    if (!bm) return;
+    if (cityKey !== key) { bm.close(); return; }
+    const c = new OffscreenCanvas(256, 256), g = c.getContext('2d');
+    try { g.drawImage(bm, 0, 0); } finally { bm.close(); }
+    const d = g.getImageData(0, 0, 256, 256).data;
+    let sum = 0, wsum = 0;
+    for (let j = 0; j < 256; j += 2) for (let i = 0; i < 256; i += 2) {
+      const r2 = ((i - px) ** 2 + (j - py) ** 2) / (40 * 40);
+      if (r2 > 4) continue;
+      const w = Math.exp(-r2);
+      sum += w * d[(j * 256 + i) * 4]; wsum += w;
+    }
+    if (wsum > 0) { cityGlow = Math.min(1, sum / wsum / 200); dirty = true; }
+  }).catch(() => {});
+}
+
 // 画面に描く
 let stats = { draw: 0, fly: 0 }, cpuMs = 0, drawMode = '';   // drawMode: 最後のコマの描き方（move・waves・still）
 function render() {
@@ -3201,6 +3434,7 @@ function render() {
   // 雲のノイズ: 雲を出すとき、できるまで毎コマ少しずつ作る
   if (CN && cloudsOn && !cloudReady) cloudGenTick();
   const frame = prepare(W, H, canvas.clientHeight);
+  updateCityGlow();
   device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
   const now = performance.now(), key = cam.pos.join() + cam.dir.join() + cam.up.join();
   if (key !== lastCam) { lastCam = key; movedAt = now; }
@@ -3218,7 +3452,8 @@ function render() {
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: f.depth.createView(), oit: f.oit, ms: false, out: view, size: [f.w, f.h], depthTex: f.depth }, query && query.set);
     // 光芒を足し（足した画面は光芒の側のテクスチャ）、にじみを足しながら（なければそのまま）画面に引き伸ばす
     const sunR = godraySun(frame.vp);
-    const src = (godrays && godrays.apply(enc, f.color, f.depth, false, f.w, f.h, sunR)) || f.color;
+    const base = reflectNight ? reflectNight.apply(enc, f.color, f.depth, false, f.w, f.h, waveView, waveSampler, reflectU(frame, f.w, f.h)) : f.color;
+    const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
     if (bloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
     else blit(enc, pipeFor(format, 'fs'), src.createView(), screen);
   } else {
@@ -3229,9 +3464,11 @@ function render() {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
       const sunR = godraySun(frame.vp);
       let src = sceneTex;
+      // 夜の水面の映り込み
+      if (reflectNight) src = reflectNight.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, waveView, waveSampler, reflectU(frame, W, H));
       if (godrays) {
-        if (bloom) src = godrays.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, sunR) || sceneTex;
-        else if (godrays.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
+        if (bloom) src = godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR) || src;
+        else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
       }
       if (bloom) bloom.apply(enc, src, screen, W, H, BLOOM_THRESHOLD, BLOOM_STRENGTH);
       else if (src) blit(enc, pipeFor(format, 'fs'), src.createView(), screen);
@@ -3271,7 +3508,7 @@ async function shot(SW, SH) {
   const color = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const depth = device.createTexture({ size: [SW, SH], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const dpr = devicePixelRatio || 1;
-  let oit = null, scene = null, chain = null, gchain = null;
+  let oit = null, scene = null, chain = null, gchain = null, rchain = null;
   const cssH = Math.min(SH / dpr, canvas.clientHeight * 2);
   shooting = { SW, SH, cssH };
   try {
@@ -3291,18 +3528,19 @@ async function shot(SW, SH) {
     device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
     const enc = device.createCommandEncoder();
     oit = oitTextures(SW, SH, 1);
-    if (bloom || godrays) scene = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    if (bloom || godrays || reflectNight) scene = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const view = (scene || color).createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: depth.createView(), oit, ms: false, out: view, size: [SW, SH], depthTex: depth });
     if (scene) {
       let src = scene;
+      if (reflectNight) { rchain = reflectNight.applyOnce(enc, scene, depth, false, SW, SH, waveView, waveSampler, reflectU(frame, SW, SH)); src = rchain.tex; }
       const sunR = godraySun(frame.vp);
       if (godrays) {
-        gchain = godrays.applyOnce(enc, scene, depth, false, SW, SH, sunR, bloom ? undefined : color.createView());
+        gchain = godrays.applyOnce(enc, src, depth, false, SW, SH, sunR, bloom ? undefined : color.createView());
         if (gchain && bloom) src = gchain.out;
       }
       if (bloom) chain = bloom.applyOnce(enc, src, color.createView(), SW, SH, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-      else if (!gchain) blit(enc, pipeFor(format, 'fs'), scene.createView(), color.createView());
+      else if (!gchain) blit(enc, pipeFor(format, 'fs'), src.createView(), color.createView());
     }
     const bpr = Math.ceil(SW * 4 / 256) * 256;
     const buf = device.createBuffer({ size: bpr * SH, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -3322,7 +3560,7 @@ async function shot(SW, SH) {
     c.getContext('2d').putImageData(img, 0, 0);
     return c;
   } finally {
-    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy();
+    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (rchain) rchain.destroy();
     shooting = null; sel = null; dirty = true;
   }
 }
@@ -3347,7 +3585,9 @@ function tick(now) {
 
 Object.assign(GE, {
   cfg, cam, setView, fovy, geoid, heightAt, pickTerrain, pickAsync, canvas, rayAt,
-  lastPick: () => lastPick, capturedOf, capturedKnown, z20Key, shot, rawMode: RAW,
+  lastPick: () => lastPick, readyLog: () => readyLog,
+  // 調べる用: Flyover のタイルの状態ごとの数（読み込み中・失敗・空・載せた など）
+  flyStates: () => { const n = {}; const walk = t => { n[t.state] = (n[t.state] || 0) + 1; if (t.kids) t.kids.forEach(walk); }; flyRoots.forEach(walk); return n; }, capturedOf, capturedKnown, z20Key, shot, rawMode: RAW,
   redraw: () => { dirty = true; }, rendered: () => rendered,
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
