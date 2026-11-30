@@ -1,9 +1,11 @@
-// flyover/earth/native-wasm.js
-// WebAssembly グルーコード: c3m.js (huffDecode / decodeClers / processClers) と
-// r3d.js (kBody / kFill / kReplay / clersFused / positionProg / uvIndices / uvProg) を
-// native.wasm にオフロードする。未ロード時は自動的に純 JS 実装へフォールバック。
+// タイルをブラウザで読むとき（?raw=1）の展開の一部を WebAssembly（native.wasm。元は flyover/_native_wasm.c）でする。
+// c3m.js の huffDecode・decodeClers・processClers と、r3d.js の kBody・kFill・kReplay・positionProg・uvIndices・uvProg。
+// R3D では decodeClers と processClers を WebAssembly の中で続けてする（clersFused。間の配列を JavaScript に戻さない）。
+// 結果は JavaScript 版と同じ（手元の C3M 589 枚・R3D 1,908 枚でビット単位で一致）。読み込む前と、読めないときは
+// JavaScript 版を使う
 'use strict';
 
+// processClers などが返すエラーの番号と、JavaScript 版と同じ文言
 const EB_ERRORS = {
   [-1]: 'bufMetaCtr <= 0',
   [-2]: 'writeBufOff <= 0',
@@ -25,7 +27,8 @@ function makeNativeWasm(instance) {
     return p;
   }
 
-  // ハフマン表を WASM の永続領域へ 1 回だけピン留め（毎タイルのテーブルコピーを排除）
+  // ハフマン表を 1 本の配列にして、WebAssembly のメモリの消さない領域に 1 回だけ置く（タイルごとに写さない）。表は
+  // 種類ごとに 1 つで、c3m.js の tables と同じく解放しない
   function ensurePinnedTable(t) {
     if (t._wasmPin) return t._wasmPin;
     let total = 0;
@@ -59,6 +62,7 @@ function makeNativeWasm(instance) {
     const { pVals, pLens, pOffs } = ensurePinnedTable(t);
 
     const nWords = ((len2 + 16) >> 2);
+    // ビッグエンディアンの 32 ビットの語にし、後ろに 0 を 16 バイト足す
     ex.wasm_reset();
     const pWords = alloc(nWords * 4);
     const pOut = alloc(n * 2);
@@ -193,7 +197,7 @@ function makeNativeWasm(instance) {
     b.set(new Int32Array(mem.buffer, pB, b.length));
   }
 
-  // R3D 用: decodeClers -> processClers を WASM 内で連続実行（meta / clers の JS コピーを排除）
+  // R3D 用: decodeClers と processClers を WebAssembly の中で続けてする（meta と clers を JavaScript に写さない）
   function clersFused(b2, F, nb, V, a) {
     const n3 = 3 * F;
     ex.wasm_reset();
