@@ -1,25 +1,17 @@
 /*
  * flyover/_native_wasm.c — Standalone zero-libc WebAssembly accelerator for ?raw=1 mode
  * Build:
- *   clang --target=wasm32 -O3 -nostdlib -Wl,--no-entry -Wl,--export-all \
+ *   clang --target=wasm32 -O3 -fno-builtin -nostdlib -Wl,--no-entry -Wl,--export-all \
  *         -Wl,--initial-memory=4194304 -Wl,--max-memory=268435456 \
  *         -o flyover/earth/native.wasm flyover/_native_wasm.c
  */
 #include <stdint.h>
 
 extern unsigned char __heap_base;
-static uint32_t heap_ptr = 0;
+static uint32_t perm_ptr = 0;
+static uint32_t temp_ptr = 0;
 
-__attribute__((export_name("wasm_reset")))
-void wasm_reset(void) {
-    heap_ptr = ((uint32_t)(uintptr_t)&__heap_base + 15u) & ~15u;
-}
-
-__attribute__((export_name("wasm_alloc")))
-uint32_t wasm_alloc(uint32_t bytes) {
-    if (heap_ptr == 0) wasm_reset();
-    uint32_t ptr = (heap_ptr + 7u) & ~7u;
-    uint32_t end = ptr + bytes;
+static uint32_t grow_for(uint32_t end) {
     uint32_t cur_pages = (uint32_t)__builtin_wasm_memory_size(0);
     uint32_t cur_bytes = cur_pages << 16;
     if (end > cur_bytes) {
@@ -28,10 +20,41 @@ uint32_t wasm_alloc(uint32_t bytes) {
             return 0;
         }
     }
-    heap_ptr = end;
+    return 1;
+}
+
+__attribute__((export_name("wasm_alloc_perm")))
+uint32_t wasm_alloc_perm(uint32_t bytes) {
+    if (perm_ptr == 0) {
+        perm_ptr = ((uint32_t)(uintptr_t)&__heap_base + 15u) & ~15u;
+    }
+    uint32_t ptr = (perm_ptr + 7u) & ~7u;
+    uint32_t end = ptr + bytes;
+    if (!grow_for(end)) return 0;
+    perm_ptr = (end + 15u) & ~15u;
+    temp_ptr = perm_ptr;
     return ptr;
 }
 
+__attribute__((export_name("wasm_reset")))
+void wasm_reset(void) {
+    if (perm_ptr == 0) {
+        perm_ptr = ((uint32_t)(uintptr_t)&__heap_base + 15u) & ~15u;
+    }
+    temp_ptr = perm_ptr;
+}
+
+__attribute__((export_name("wasm_alloc")))
+uint32_t wasm_alloc(uint32_t bytes) {
+    if (temp_ptr == 0) wasm_reset();
+    uint32_t ptr = (temp_ptr + 7u) & ~7u;
+    uint32_t end = ptr + bytes;
+    if (!grow_for(end)) return 0;
+    temp_ptr = end;
+    return ptr;
+}
+
+/* ---------------- 64-bit safe shifts ---------------- */
 static inline uint64_t shl64(uint64_t x, int32_t n) {
     return (n >= 0 && n < 64) ? (x << n) : 0ULL;
 }
@@ -40,6 +63,7 @@ static inline uint64_t shr64(uint64_t x, int32_t n) {
     return (n >= 0 && n < 64) ? (x >> n) : 0ULL;
 }
 
+/* ---------------- 1. C3M Huffman Decode ---------------- */
 __attribute__((export_name("huffman_decode_wasm")))
 void huffman_decode_wasm(
     const uint32_t *words,
@@ -137,6 +161,7 @@ void huffman_decode_wasm(
     }
 }
 
+/* ---------------- 2. R3D Bitstream & Replay ---------------- */
 __attribute__((export_name("r3d_k_body_wasm")))
 int32_t r3d_k_body_wasm(
     const uint8_t *by,
@@ -287,4 +312,536 @@ void r3d_k_replay_wasm(
             out[v] = last + D[v];
         }
     }
+}
+
+/* ---------------- 3. Edgebreaker (decodeClers + processClers) ---------------- */
+static inline int32_t wrap_i(int32_t i, int32_t n) {
+    return (i < 0) ? (i + n) : i;
+}
+
+static inline int32_t align3_i(int32_t x) {
+    return 3 * (x / 3);
+}
+
+static inline int32_t nxt_i(int32_t i) {
+    if (i >= 0) {
+        int32_t r = i % 3;
+        return i - r + (r == 0 ? 1 : (r == 1 ? 2 : 0));
+    }
+    return align3_i(i) + i + 1 - align3_i(i + 1);
+}
+
+static inline int32_t prv_i(int32_t i) {
+    if (i >= 0) {
+        int32_t r = i % 3;
+        return i - r + (r == 0 ? 2 : (r == 1 ? 0 : 1));
+    }
+    return align3_i(i) + i + 2 - align3_i(i + 2);
+}
+
+static inline uint32_t bits_read(const uint8_t *b2, int32_t b2_len, uint32_t *pos, uint32_t n) {
+    uint32_t p = *pos;
+    uint32_t v = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t byte_i = p >> 3;
+        uint32_t bit = (byte_i < (uint32_t)b2_len) ? ((uint32_t)b2[byte_i] >> (7u - (p & 7u))) & 1u : 0u;
+        v = (v << 1) | bit;
+        p++;
+    }
+    *pos = p;
+    return v;
+}
+
+#define EB_C 67
+#define EB_L 76
+#define EB_E 69
+#define EB_R 82
+#define EB_S 83
+#define EB_P 80
+
+/* Returns 0 on success, -1 on "no decoding of data2". Outputs metaCtr & wbo via out_pair[2]. */
+__attribute__((export_name("edgebreaker_decode_clers_wasm")))
+int32_t edgebreaker_decode_clers_wasm(
+    const uint8_t *b2,
+    int32_t b2_len,
+    int32_t res9,
+    int32_t b5unkn32,
+    const int32_t *opp,
+    int32_t opp_len,
+    int32_t *meta,
+    uint8_t *clers,
+    int32_t *out_pair
+) {
+    for (int32_t i = 0; i < res9; i++) meta[i] = 0;
+    int32_t clers_len = res9 * 3;
+    for (int32_t i = 0; i < clers_len; i++) clers[i] = 0;
+
+    int32_t wbo = 0;
+    if (b5unkn32 == 0 && res9 > 0) {
+        wbo = 1;
+        clers[0] = EB_P;
+    }
+    if (wbo >= res9) return -1;
+
+    uint32_t bit_pos = 0;
+    int32_t updown = 0;
+    int32_t metaCtr = 0;
+
+    for (;;) {
+        int32_t tri = 3 * wbo;
+        int32_t wboTmp = wbo;
+        int32_t oth = 0;
+        int32_t restart = 0;
+        for (;;) {
+            uint8_t out = EB_C;
+            if (bits_read(b2, b2_len, &bit_pos, 1)) {
+                uint32_t code = bits_read(b2, b2_len, &bit_pos, 2);
+                if (code == 0) break;
+                if (code == 3) {
+                    wbo += oth + 1;
+                    clers[wboTmp + oth] = EB_E;
+                    if (updown > 0) {
+                        updown--;
+                        if (wbo < res9) { restart = 1; break; }
+                        out_pair[0] = metaCtr;
+                        out_pair[1] = wbo;
+                        return 0;
+                    }
+                    int32_t bmc = metaCtr + 1;
+                    if (wbo < res9) {
+                        if (bmc >= b5unkn32) {
+                            clers[wboTmp + 1 + oth] = EB_P;
+                            wbo = wboTmp + oth + 2;
+                        } else {
+                            meta[metaCtr + 1] = wbo;
+                        }
+                    }
+                    if (wbo >= res9) {
+                        out_pair[0] = metaCtr + 1;
+                        out_pair[1] = wbo;
+                        return 0;
+                    }
+                    metaCtr = bmc;
+                    restart = 1;
+                    break;
+                }
+                out = (code == 1) ? EB_R : EB_L;
+            }
+            clers[wbo + oth] = out;
+            oth++;
+            tri += 3;
+            if (oth + wbo >= res9) {
+                out_pair[0] = metaCtr;
+                out_pair[1] = wbo + oth;
+                return 0;
+            }
+        }
+        if (restart) continue;
+        clers[wbo + oth] = EB_S;
+        if (opp[wrap_i(prv_i(tri), opp_len)] == -1) updown++;
+        wbo += oth + 1;
+        if (wbo < res9) continue;
+        out_pair[0] = metaCtr;
+        out_pair[1] = wbo;
+        return 0;
+    }
+}
+
+static int32_t close_star_w(int32_t *a, int32_t *b, int32_t n, int32_t c, int32_t t2) {
+    int32_t t1 = align3_i(c);
+    int32_t t2i = prv_i(c);
+    int32_t t3 = t2i;
+    int32_t t4 = a[wrap_i(t2i, n)];
+    int32_t t5 = c;
+    int32_t t6 = 0;
+    int32_t has_t6 = 0;
+    int32_t i = 0;
+    for (; i <= n; i++) {
+        t6 = t5 + 1;
+        has_t6 = 1;
+        if (t4 < 0) break;
+        b[wrap_i(t1 + t6 - align3_i(t6), n)] = t2;
+        if (t4 == c) { has_t6 = 0; break; }
+        t5 = a[wrap_i(t3, n)];
+        t1 = align3_i(t5);
+        t2i = prv_i(t5);
+        t3 = t2i;
+        t4 = a[wrap_i(t2i, n)];
+    }
+    if (i > n) return -3; /* closeStar infinite */
+    if (has_t6) b[wrap_i(t1 + t6 - align3_i(t6), n)] = t2;
+    if (t2i >= 0) a[wrap_i(t3, n)] = c;
+    if (c >= 0) a[c] = t2i;
+    return 0;
+}
+
+static int32_t read_boundary_w(const int32_t *a, int32_t *b, int32_t n, int32_t some, int32_t *vert) {
+    int32_t t1 = nxt_i(some);
+    int32_t result = 0;
+    int32_t i = 0;
+    for (; i <= n; i++) {
+        result = nxt_i(t1);
+        t1 = a[wrap_i(result, n)];
+        if (t1 < 0) break;
+    }
+    if (i > n) return -4; /* readBoundary infinite */
+    for (i = 0; i <= n; i++) {
+        b[wrap_i(nxt_i(result), n)] = *vert;
+        result = prv_i(result);
+        int32_t t4 = a[wrap_i(result, n)];
+        int32_t v = *vert;
+        int32_t k = 0;
+        while (t4 >= 0) {
+            b[wrap_i(nxt_i(t4), n)] = v;
+            result = prv_i(t4);
+            t4 = a[wrap_i(result, n)];
+            v = *vert;
+            if (++k > n) return -4;
+        }
+        *vert = v - 1;
+        if (b[wrap_i(nxt_i(result), n)] != -1) break;
+    }
+    if (i > n) return -4;
+    return 0;
+}
+
+/* Error codes:
+ *   0: OK
+ *  -1: bufMetaCtr <= 0
+ *  -2: writeBufOff <= 0
+ *  -3: closeStar infinite
+ *  -4: readBoundary infinite
+ *  -5: S boundary infinite
+ *  -6: unknown CLERS symbol
+ *  -7: res1v_min1ag not -1
+ */
+__attribute__((export_name("edgebreaker_process_clers_wasm")))
+int32_t edgebreaker_process_clers_wasm(
+    const int32_t *meta,
+    int32_t nm,
+    int32_t metaCtr,
+    const uint8_t *clers,
+    int32_t nc,
+    int32_t wbo,
+    int32_t b5unkn32,
+    int32_t res1,
+    int32_t *a,
+    int32_t *b,
+    int32_t n,
+    int32_t *tmp_stack
+) {
+    if (metaCtr <= 0) return -1;
+    if (wbo <= 0) return -2;
+    int32_t nt = 3 * wbo;
+    int32_t stackN = 0;
+    int32_t vert = res1 - 1;
+    wbo--;
+
+    for (;;) {
+        int32_t keep = b5unkn32;
+        metaCtr--;
+        int32_t t1 = -1;
+        while (b5unkn32 <= metaCtr || (metaCtr >= 0 && wbo >= meta[metaCtr])) {
+            uint8_t s = clers[wrap_i(wbo, nc)];
+            int32_t w3 = 3 * wbo;
+            if (s == EB_C) {
+                if (t1 >= 0) a[t1] = w3 + 1;
+                if (w3 >= -1) a[w3 + 1] = t1;
+                int32_t t2 = vert--;
+                int32_t err = close_star_w(a, b, n, w3 + 2, t2);
+                if (err) return err;
+                b5unkn32 = keep;
+            } else if (s == EB_L) {
+                if (t1 >= 0) a[t1] = w3 + 1;
+                if (w3 >= -1) a[w3 + 1] = t1;
+            } else if (s == EB_E) {
+                if (t1 > 0) tmp_stack[stackN++] = t1;
+            } else if (s == EB_R) {
+                int32_t t3 = w3 + 2;
+                if (t1 >= 0) a[t1] = t3;
+                if (t3 >= 0) a[w3 + 2] = t1;
+            } else if (s == EB_S) {
+                if (t1 >= 0) a[t1] = w3 + 1;
+                if (w3 >= -1) a[w3 + 1] = t1;
+                int32_t t4 = w3 + 2;
+                int32_t t5 = a[wrap_i(w3 + 2, n)];
+                if (t5 == -1) {
+                    int32_t t6 = tmp_stack[wrap_i(stackN - 1, nt)];
+                    if (t4 >= 0) a[w3 + 2] = t6;
+                    stackN--;
+                    if (t6 >= 0) a[t6] = t4;
+                } else if (t5 <= -2) {
+                    int32_t t7 = -t5;
+                    if (t4 >= 0) a[w3 + 2] = t7;
+                    a[t7] = t4;
+                    int32_t t8 = 0, i = 0;
+                    for (; i <= n; i++) {
+                        t8 = nxt_i(t4);
+                        t4 = a[wrap_i(t8, n)];
+                        if (!(t4 >= 0)) break;
+                    }
+                    if (i > n) return -5;
+                    int32_t err = read_boundary_w(a, b, n, t8, &vert);
+                    if (err) return err;
+                }
+            } else if (s == EB_P) {
+                if (t1 >= 0) a[t1] = w3;
+                if (wbo >= 0) a[w3] = t1;
+                int32_t err = close_star_w(a, b, n, w3 + 1, vert - 2);
+                if (err) return err;
+                err = close_star_w(a, b, n, w3 + 2, vert - 1);
+                if (err) return err;
+                err = close_star_w(a, b, n, w3, vert);
+                if (err) return err;
+                vert -= 3;
+                metaCtr--;
+                b5unkn32 = keep;
+            } else {
+                return -6;
+            }
+            t1 = w3;
+            wbo--;
+        }
+        int32_t t9 = 0;
+        if (b5unkn32 != 0) {
+            int32_t err = read_boundary_w(a, b, n, 3 * meta[wrap_i(metaCtr, nm)] + 1, &vert);
+            if (err) return err;
+            t9 = b5unkn32 - 1;
+        }
+        b5unkn32 = t9;
+        if (metaCtr <= 0) break;
+    }
+    if (vert != -1) return -7;
+    return 0;
+}
+
+/* Fused decodeClers -> processClers inside WASM memory (zero intermediate JS copy) */
+__attribute__((export_name("edgebreaker_clers_fused_wasm")))
+int32_t edgebreaker_clers_fused_wasm(
+    const uint8_t *b2,
+    int32_t b2_len,
+    int32_t F,
+    int32_t nb,
+    int32_t V,
+    int32_t *a,
+    int32_t *b,
+    int32_t *meta,
+    uint8_t *clers,
+    int32_t *tmp_stack
+) {
+    int32_t pair[2] = {0, 0};
+    int32_t err = edgebreaker_decode_clers_wasm(b2, b2_len, F, nb, a, 3 * F, meta, clers, pair);
+    if (err) return -10;
+    for (int32_t i = 0; i < 3 * F; i++) b[i] = -1;
+    return edgebreaker_process_clers_wasm(meta, F, pair[0], clers, 3 * F, pair[1], nb, V, a, b, 3 * F, tmp_stack);
+}
+
+/* ---------------- 4. R3D Topology & Program Builders ---------------- */
+__attribute__((export_name("r3d_position_prog_wasm")))
+int32_t r3d_position_prog_wasm(
+    const int32_t *cor,
+    const int32_t *a,
+    int32_t F,
+    int32_t V,
+    uint8_t *seen,
+    uint8_t *done,
+    int32_t *queue,
+    int32_t *prog
+) {
+    for (int32_t i = 0; i < V; i++) seen[i] = 0;
+    for (int32_t i = 0; i < F; i++) done[i] = 0;
+    int32_t m = 0;
+
+    for (int32_t st = 0; st < F; st++) {
+        if (done[st]) continue;
+        int32_t c3 = 3 * st;
+        int32_t s0 = cor[c3], s1 = cor[c3 + 1], s2 = cor[c3 + 2];
+        if (!seen[s0]) {
+            int32_t o = 5 * m++;
+            prog[o] = 0; prog[o + 1] = s0; prog[o + 2] = 0; prog[o + 3] = 0; prog[o + 4] = 0;
+            seen[s0] = 1;
+        }
+        if (!seen[s1]) {
+            int32_t o = 5 * m++;
+            prog[o] = 1; prog[o + 1] = s1; prog[o + 2] = s0; prog[o + 3] = 0; prog[o + 4] = 0;
+            seen[s1] = 1;
+        }
+        if (!seen[s2]) {
+            int32_t o = 5 * m++;
+            prog[o] = 2; prog[o + 1] = s2; prog[o + 2] = s0; prog[o + 3] = s1; prog[o + 4] = 0;
+            seen[s2] = 1;
+        }
+        done[st] = 1;
+        int32_t hd = 0, tail = 1;
+        queue[0] = c3;
+        while (hd < tail) {
+            int32_t b0 = (queue[hd++] / 3) * 3;
+            for (int32_t ii = b0; ii < b0 + 3; ii++) {
+                int32_t av = a[ii];
+                if (av >= 0) {
+                    int32_t tri = av / 3;
+                    if (!done[tri]) {
+                        done[tri] = 1;
+                        queue[tail++] = av;
+                        int32_t v = cor[av];
+                        if (!seen[v]) {
+                            seen[v] = 1;
+                            int32_t o = 5 * m++;
+                            prog[o] = 3;
+                            prog[o + 1] = v;
+                            prog[o + 2] = cor[b0 + (ii + 1) % 3];
+                            prog[o + 3] = cor[b0 + (ii + 2) % 3];
+                            prog[o + 4] = cor[ii];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return m;
+}
+
+static inline int32_t is_seam_w(const int32_t *a, const uint8_t *nib, int32_t c) {
+    if ((nib[c / 3] >> (c % 3)) & 1) return 1;
+    int32_t o = a[c];
+    return (o >= 0 && (((nib[o / 3] >> (o % 3)) & 1) == 1));
+}
+
+__attribute__((export_name("r3d_uv_indices_wasm")))
+int32_t r3d_uv_indices_wasm(
+    const int32_t *cor,
+    const int32_t *a,
+    const uint8_t *nib,
+    int32_t F,
+    int32_t V,
+    uint8_t *done,
+    int32_t *triChart,
+    int32_t *res,
+    int32_t *uvof,
+    int32_t *stamp,
+    int32_t *kidII,
+    int32_t *kidAV,
+    int32_t *kidN,
+    int32_t *kidI
+) {
+    for (int32_t i = 0; i < F; i++) { done[i] = 0; triChart[i] = 0; }
+    for (int32_t i = 0; i < 3 * F; i++) res[i] = -1;
+    for (int32_t i = 0; i < V; i++) { uvof[i] = 0; stamp[i] = 0; }
+
+    int32_t n = 0, chart = 0;
+    for (int32_t st = 0; st < F; st++) {
+        if (done[st]) continue;
+        chart++;
+        triChart[st] = chart - 1;
+        for (int32_t c = 3 * st; c < 3 * st + 3; c++) {
+            res[c] = n;
+            uvof[cor[c]] = n;
+            stamp[cor[c]] = chart;
+            n++;
+        }
+        done[st] = 1;
+        int32_t depth = 0, cur = 3 * st;
+        while (cur >= 0) {
+            int32_t b0 = (cur / 3) * 3;
+            int32_t k = 0;
+            for (int32_t j = 0; j < 3; j++) {
+                int32_t ii = b0 + 2 - j;
+                int32_t av = a[ii];
+                if (av < 0 || done[av / 3] || is_seam_w(a, nib, ii)) continue;
+                int32_t bad = 0;
+                int32_t ab = (av / 3) * 3;
+                int32_t q0 = ab + (av + 1) % 3;
+                int32_t o0 = a[q0];
+                if (o0 >= 0 && done[o0 / 3] && !is_seam_w(a, nib, q0)) bad = 1;
+                if (!bad) {
+                    int32_t q1 = ab + (av + 2) % 3;
+                    int32_t o1 = a[q1];
+                    if (o1 >= 0 && done[o1 / 3] && !is_seam_w(a, nib, q1)) bad = 1;
+                }
+                if (!bad) {
+                    kidII[depth * 3 + k] = ii;
+                    kidAV[depth * 3 + k] = av;
+                    k++;
+                }
+            }
+            kidN[depth] = k;
+            kidI[depth] = 0;
+            depth++;
+            cur = -1;
+            while (depth > 0 && cur < 0) {
+                int32_t d = depth - 1;
+                if (kidI[d] == kidN[d]) { depth--; continue; }
+                int32_t ii = kidII[d * 3 + kidI[d]];
+                int32_t av = kidAV[d * 3 + kidI[d]];
+                kidI[d]++;
+                int32_t tri = av / 3;
+                if (done[tri]) continue;
+                done[tri] = 1;
+                triChart[tri] = chart - 1;
+                int32_t ab = tri * 3, ib = (ii / 3) * 3;
+                res[ab + (av + 2) % 3] = res[ib + (ii + 1) % 3];
+                res[ab + (av + 1) % 3] = res[ib + (ii + 2) % 3];
+                int32_t v = cor[av];
+                if (stamp[v] != chart) { stamp[v] = chart; uvof[v] = n; n++; }
+                res[av] = uvof[v];
+                cur = av;
+            }
+        }
+    }
+    return n;
+}
+
+__attribute__((export_name("r3d_uv_prog_wasm")))
+int32_t r3d_uv_prog_wasm(
+    const int32_t *res,
+    const int32_t *a,
+    int32_t F,
+    int32_t U,
+    uint8_t *known,
+    uint8_t *done,
+    int32_t *queue,
+    int32_t *prog
+) {
+    for (int32_t i = 0; i < U; i++) known[i] = 0;
+    for (int32_t i = 0; i < F; i++) done[i] = 0;
+    int32_t m = 0;
+
+    for (int32_t st = 0; st < F; st++) {
+        if (done[st]) continue;
+        int32_t c3 = 3 * st;
+        int32_t u0 = res[c3], u1 = res[c3 + 1], u2 = res[c3 + 2];
+        int32_t o0 = 5 * m++; prog[o0] = 0; prog[o0 + 1] = u0; prog[o0 + 2] = 0; prog[o0 + 3] = 0; prog[o0 + 4] = 0;
+        int32_t o1 = 5 * m++; prog[o1] = 1; prog[o1 + 1] = u1; prog[o1 + 2] = u0; prog[o1 + 3] = 0; prog[o1 + 4] = 0;
+        int32_t o2 = 5 * m++; prog[o2] = 2; prog[o2 + 1] = u2; prog[o2 + 2] = u0; prog[o2 + 3] = u1; prog[o2 + 4] = 0;
+        known[u0] = 1; known[u1] = 1; known[u2] = 1;
+        done[st] = 1;
+        int32_t hd = 0, tail = 1;
+        queue[0] = c3;
+        while (hd < tail) {
+            int32_t b0 = (queue[hd++] / 3) * 3;
+            for (int32_t ii = b0; ii < b0 + 3; ii++) {
+                int32_t av = a[ii];
+                if (av < 0) continue;
+                int32_t tri = av / 3;
+                if (done[tri]) continue;
+                int32_t ab = tri * 3;
+                if (res[b0 + (ii + 1) % 3] == res[ab + (av + 2) % 3] &&
+                    res[b0 + (ii + 2) % 3] == res[ab + (av + 1) % 3]) {
+                    done[tri] = 1;
+                    queue[tail++] = av;
+                    int32_t u = res[av];
+                    if (!known[u]) {
+                        known[u] = 1;
+                        int32_t o = 5 * m++;
+                        prog[o] = 3;
+                        prog[o + 1] = u;
+                        prog[o + 2] = res[b0 + (ii + 1) % 3];
+                        prog[o + 3] = res[b0 + (ii + 2) % 3];
+                        prog[o + 4] = res[ii];
+                    }
+                }
+            }
+        }
+    }
+    return m;
 }
