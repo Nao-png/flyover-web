@@ -24,6 +24,7 @@ iOS 27 の新しい Flyover（style 98、R3D）は、iOS 27 として要求し�
 """
 import asyncio
 import base64
+import contextlib
 import hashlib
 import math
 import os
@@ -34,6 +35,11 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from urllib.parse import quote, urlparse
+
+try:
+    from Crypto.Cipher import AES as _AES
+except ImportError:
+    _AES = None
 
 import requests
 import requests.adapters
@@ -171,12 +177,27 @@ class Net:
         self.slots = [asyncio.Semaphore(self.STREAMS) for _ in self.http]
         self.errors = (httpx.TransportError,)
         self.active = {"bulk": 0, "ground": 0}     # lane ごとの要求の数（出し直しは数えない）
+        self._ground_ready = None                  # ground の要求を待たせたときに起こす合図（イベントループの中で初めて作る）
         # 取り方の設定（earth.py の /api/netconfig で変えられる。比べる用）: hedge: もう 1 本出すまで [秒]、hedge_below:
         # 出ている要求がこれより少ないときだけ、遅れたものをもう 1 本出す（0 なら数を見ない）、limit: 全部の接続で同時に
         # 出す要求の上限（0 なら STREAMS x 接続の数まで）
         self.config = {"hedge": HEDGE, "hedge_below": HEDGE_BELOW, "limit": 0}
         self._limit = None
         self.reset_stats()
+
+    def warm(self, url):
+        """全部の接続に HEAD を 1 つずつ送り、接続（TCP と TLS）を前もって作っておく（最初のタイルが 1 往復早くなる）。
+        失敗しても何もしない。数（stats）にも入れない。"""
+        async def _probe(client):
+            try:
+                await asyncio.wait_for(client.request("HEAD", url), 5.0)
+            except Exception:
+                pass
+
+        async def _all():
+            await asyncio.gather(*(_probe(c) for c in list(self.http)), return_exceptions=True)
+
+        return asyncio.run_coroutine_threadsafe(_all(), self.loop)
 
     def configure(self, **kw):
         """取り方の設定を変える（hedge、hedge_below、limit。イベントループのスレッドで呼ぶ）。"""
@@ -195,15 +216,19 @@ class Net:
 
     def stats_summary(self):
         st = dict(self.stats)
-        pct = lambda a, q: round(sorted(a)[min(len(a) - 1, int(q * len(a)))]) if a else None
+        def _pct(s, q):
+            return round(s[min(len(s) - 1, int(q * len(s)))]) if s else None
         for k in ("ms", "one_ms"):
-            a = st.pop(k)
-            st[k] = {"n": len(a), "p50": pct(a, 0.5), "p90": pct(a, 0.9), "p99": pct(a, 0.99), "max": round(max(a)) if a else None}
+            s = sorted(st.pop(k))
+            st[k] = {"n": len(s), "p50": _pct(s, 0.5), "p90": _pct(s, 0.9), "p99": _pct(s, 0.99), "max": round(s[-1]) if s else None}
         t0, t1 = st.pop("t0"), st.pop("t1")
         st["span_s"] = round(t1 - t0, 2) if t0 is not None and t1 else None
         st["mbps"] = round(st["bytes"] * 8 / 1e6 / (t1 - t0), 1) if st["span_s"] else None
-        st["by_flight"] = {f"{k}-{k + 15}": {"n": len(a), "p50": pct(a, 0.5), "p90": pct(a, 0.9)}
-                           for k, a in sorted(st["by_flight"].items())}
+        by_flight = {}
+        for k, a in sorted(st["by_flight"].items()):
+            s = sorted(a)
+            by_flight[f"{k}-{k + 15}"] = {"n": len(s), "p50": _pct(s, 0.5), "p90": _pct(s, 0.9)}
+        st["by_flight"] = by_flight
         return st
 
     def get(self, make_url, method="GET", lane="bulk"):
@@ -276,9 +301,14 @@ class Net:
             i = self._pick(lane, {i})
 
     async def _get(self, make_url, method, lane):
+        if self._ground_ready is None:
+            self._ground_ready = asyncio.Event()
+            self._ground_ready.set()
+        # ground は、bulk も ground も混んでいる間は待つ（前は 50 ms ごとに見に行った。今は要求が終わって空いたら起こす）
         if lane == "ground":
             while self.active["bulk"] >= self.BUSY and self.active["ground"] >= self.GROUND_BUSY:
-                await asyncio.sleep(0.05)
+                self._ground_ready.clear()
+                await self._ground_ready.wait()
         self.active[lane] += 1
         self.stats["get"] += 1
         t0 = self.loop.time()
@@ -293,6 +323,8 @@ class Net:
             raise
         finally:
             self.active[lane] -= 1
+            if self._ground_ready is not None and (self.active["bulk"] < self.BUSY or self.active["ground"] < self.GROUND_BUSY):
+                self._ground_ready.set()
 
     async def _hedged(self, make_url, method, lane):
         tasks, used = {}, set()
@@ -328,6 +360,7 @@ class Net:
 
 class Client:
     def __init__(self, cache_dir="cache", session=None):
+        _own_session = session is None
         if session is None:
             session = requests.Session()
             adapter = requests.adapters.HTTPAdapter(pool_connections=8, pool_maxsize=128)
@@ -346,6 +379,9 @@ class Client:
         self._r3d = None                        # (URL, 版)。r3d_source が初めて呼ばれたときに決める
         self._r3d_index = None                  # 目録の (URL, 版)
         self._indexes, self._index_lock, self._index_locks = {}, threading.Lock(), {}   # 読んだ目録（新しく使った順）
+        self._tile_locks, self._tile_locks_lock = {}, threading.Lock()                  # 取りに行っている最中のタイルの鍵（_tile_lock）
+        self._prefetching = set()                                                       # 先読みしている最中の目録
+        self._prefetch_pool = None                                                      # 目録を先読みするスレッド（2 本）
         self._by_tile = {}
         for r in self.regions:
             m = re.fullmatch(r"Reg_z9_(\d+)_(\d+)", r["name"] or "")
@@ -357,6 +393,8 @@ class Client:
             if not re.fullmatch(r"Reg_z9_(\d+)_(\d+)", r["name"] or ""):
                 for k in _tiles_within(r["lat"], r["lon"], r["radius"], 9):
                     self._by_tile.setdefault(k, r)
+        if _own_session and self.c3m_url:
+            self._net.warm(self.c3m_url)
 
     def _cached(self, name, url, max_age=None):
         path = os.path.join(self.cache_dir, name)
@@ -373,7 +411,9 @@ class Client:
 
     def auth(self, url):
         """URL に sid と accessKey を付ける（pkg/mps/auth/auth.go と同じ）。"""
-        from Crypto.Cipher import AES
+        AES = _AES
+        if AES is None:
+            from Crypto.Cipher import AES
 
         p3 = "".join(random.choices(string.ascii_letters + string.digits, k=16))
         token = TOKEN_P1 + self.manifest.token_p2 + p3
@@ -417,19 +457,38 @@ class Client:
         r.raise_for_status()
         return r.content or None
 
+    @contextlib.contextmanager
+    def _tile_lock(self, key):
+        """同じタイルを同時に取りに行かないための鍵（with で使う）。後から来たほうは待ち、鍵を取ったら保存したファイルを
+        読む。鍵は取り終えたら捨てる（取ったタイルの数だけ残り続けないよう）"""
+        with self._tile_locks_lock:
+            lock = self._tile_locks.setdefault(key, threading.Lock())
+        with lock:
+            try:
+                yield
+            finally:
+                with self._tile_locks_lock:
+                    if self._tile_locks.get(key) is lock:
+                        del self._tile_locks[key]
+
     def tile_cached(self, region, x, y, z, h):
         """tile と同じだが、cache/c3m/<region>_<版>/ に保存し、次からはそれを使う。
-        データのないタイルは .empty を置いて覚えておく。"""
+        データのないタイルは .empty を置いて覚えておく。同じタイルを同時に頼まれたら 1 回だけ取る。"""
         d = os.path.join(self.cache_dir, "c3m", f"{region['region']}_{region['version']}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.c3m")
         if os.path.exists(path):
             return open(path, "rb").read()
         if os.path.exists(path + ".empty"):
             return None
-        b = self.tile(region, x, y, z, h)
-        os.makedirs(d, exist_ok=True)
-        _write(path + ".empty" if b is None else path, b or b"")
-        return b
+        with self._tile_lock(("c3m", region["region"], region["version"], z, x, y, h)):
+            if os.path.exists(path):
+                return open(path, "rb").read()
+            if os.path.exists(path + ".empty"):
+                return None
+            b = self.tile(region, x, y, z, h)
+            os.makedirs(d, exist_ok=True)
+            _write(path + ".empty" if b is None else path, b or b"")
+            return b
 
     def r3d_source(self):
         """style 98 のタイルの (URL, 版)。iOS 27 のマニフェストになければ None。"""
@@ -461,9 +520,51 @@ class Client:
                     return None
             with self._index_lock:
                 self._indexes[key] = index
-                while len(self._indexes) > 16:
+                while len(self._indexes) > 32:
                     del self._indexes[next(iter(self._indexes))]
+        if not known:
+            self._prefetch_neighbors(*key)
         return index.heights.get((z, x, y), []) if index else []
+
+    def _prefetch_neighbors(self, iz, ix, iy):
+        """初めて読んだ目録の東西南北の 4 枚を、別のスレッドで先に読んでおく（カメラを動かしたときに目録を待たない）。"""
+        lim = (1 << iz) - 1
+        nbrs = [(iz, nx, ny) for nx, ny in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1))
+                if 0 <= nx <= lim and 0 <= ny <= lim]
+        todo = []
+        with self._index_lock:
+            for nk in nbrs:
+                if nk not in self._indexes and nk not in self._prefetching:
+                    self._prefetching.add(nk)
+                    todo.append(nk)
+            if todo and self._prefetch_pool is None:
+                from concurrent.futures import ThreadPoolExecutor
+                self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="index-prefetch")
+            pool = self._prefetch_pool
+        if not todo or pool is None:
+            return
+
+        def _run(nk):
+            try:
+                with self._index_lock:
+                    lock = self._index_locks.setdefault(nk, threading.Lock())
+                with lock:
+                    with self._index_lock:
+                        if nk in self._indexes:
+                            return
+                    idx = self._load_index(*nk)
+                    with self._index_lock:
+                        self._indexes[nk] = idx
+                        while len(self._indexes) > 32:
+                            del self._indexes[next(iter(self._indexes))]
+            except Exception:
+                pass
+            finally:
+                with self._index_lock:
+                    self._prefetching.discard(nk)
+
+        for nk in todo:
+            pool.submit(_run, nk)
 
     def _load_index(self, z, x, y):
         """目録 1 枚（cache/style100/<版>/ に保存する）。データのない所は None。"""
@@ -492,7 +593,8 @@ class Client:
         return r.content or None
 
     def r3d_tile_cached(self, region, x, y, z, h):
-        """r3d_tile と同じだが、cache/r3d/<region>_<style 98 の版>/ に保存し、次からはそれを使う。"""
+        """r3d_tile と同じだが、cache/r3d/<region>_<style 98 の版>/ に保存し、次からはそれを使う。
+        同じタイルを同時に頼まれたら 1 回だけ取る。"""
         url, v = self.r3d_source()
         d = os.path.join(self.cache_dir, "r3d", f"{region['region']}_{v}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.r3d")
@@ -501,27 +603,37 @@ class Client:
                 return open(path, "rb").read()
             if os.path.exists(path + ".empty"):
                 return None
-        b = self.r3d_tile(region, x, y, z, h)
-        os.makedirs(d, exist_ok=True)
-        _write(path + ".empty" if b is None else path, b or b"")
-        return b
+        with self._tile_lock(("r3d", region["region"], v, z, x, y, h)):
+            if not self.nocache:
+                if os.path.exists(path):
+                    return open(path, "rb").read()
+                if os.path.exists(path + ".empty"):
+                    return None
+            b = self.r3d_tile(region, x, y, z, h)
+            os.makedirs(d, exist_ok=True)
+            _write(path + ".empty" if b is None else path, b or b"")
+            return b
 
     def _style_tile(self, style, x, y, z, ext):
-        """衛星画像や地形のタイル（cache/<style>/ に保存する）。データのないものは None。"""
+        """衛星画像や地形のタイル（cache/<style>/ に保存する）。データのないものは None。同じタイルを同時に頼まれたら
+        1 回だけ取る（前は同じ地形のタイルを 2 つのスレッドが取り、Windows では保存の置き換えがぶつかって失敗した）。"""
         v = self.manifest.versions.get(style, 0)
         path = os.path.join(self.cache_dir, f"style{style}", str(v), str(z), f"{x}_{y}.{ext}")
         if os.path.exists(path):
             return open(path, "rb").read() or None
-        url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
-        r = self._get(url, lane="ground")
-        if r.status_code == 404:
-            b = b""
-        else:
-            r.raise_for_status()
-            b = r.content
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        _write(path, b)
-        return b or None
+        with self._tile_lock((style, v, z, x, y)):
+            if os.path.exists(path):
+                return open(path, "rb").read() or None
+            url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
+            r = self._get(url, lane="ground")
+            if r.status_code == 404:
+                b = b""
+            else:
+                r.raise_for_status()
+                b = r.content
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            _write(path, b)
+            return b or None
 
     def satellite(self, x, y, z):
         """衛星画像のタイル（JPEG）。"""
