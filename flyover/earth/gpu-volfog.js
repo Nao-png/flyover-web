@@ -1,14 +1,10 @@
-// WebGPU 版のビューア（gpu.html）の夜景用 3D ボリューメトリック・フロクセルフォグ（Volumetric Froxel Fog）。
-//
-// 3 パス構成（128 x 72 x 48 の 3D 視錐台ボクセルグリッド）:
-// 1. csInject（Compute, 128x72x48）:
-//    指数深度スライスごとに地球曲率補正付きの 3D 高度と位置を計算し、地表付近の控えめな夜気密度に、
-//    描画済み夜景フレームの発光ホットスポット（繁華街・競技場・幹線道路・タワー）から立ち上る光のドームを注入する。
-// 2. csAccum（Compute, 128x72 レイを奥行き 0..47 へ積分）:
-//    スライス 0 を透過率 1・散乱 0 とし、Beer-Lambert 則で前面から背面へ累積積分する。
-// 3. fsApply（Fragment, フル解像度）:
-//    空と地面を分けず同一のユークリッド距離＋同一の連続式（base * fog.a + fog.rgb）で 3D テクスチャを
-//    合成し、山の稜線と夜空の境界が切れないようにする（α の 1 - 水面は保持）。
+// WebGPU 版のビューア（gpu.html）の夜景の、地表近くの夜気と、街明かりで照らされた光のドーム（3D の霧）。
+// 画面を縦横 128 x 72 に分け、奥行きを 48 段（遠いほど間隔を広く）に分けた箱の 3D の画像に、
+// 1. 箱ごとに地表からの高さ（地球の丸みも入れる）を求め、低いほど濃い夜気の濃さと、まわりの画面で光っている所
+//    （繁華街・競技場・幹線道路・塔）の色を上空へ広げた光を入れる（csInject）
+// 2. 手前から奥へ、光が抜ける割合（濃さ x 距離の exp）を掛けながら足していく（csAccum）
+// 3. 画素ごとにその距離の箱を引き、元の色 x 抜ける割合 + 霧の光 にする（fsApply）。空も地面も同じ距離の求め方と
+//    同じ式で混ぜるので（空は 24 km 先）、山の稜線と夜空の境目に段がつかない。アルファ（1 - 水面）はそのまま残す
 'use strict';
 function makeVolFog(device, format) {
   const FX = 128, FY = 72, FZ = 48;
@@ -17,8 +13,8 @@ function makeVolFog(device, format) {
   const injectCode = /* wgsl */`
 struct P {
   ivp: mat4x4f,
-  nup: vec4f,     // xyz: up, w: time [s]
-  ngrid: vec4f,   // xyz: camOffset from 20km grid, w: camAlt [m]
+  nup: vec4f,     // xyz: カメラの真上の向き、w: 時刻 [秒]
+  ngrid: vec4f,   // xyz: 20 km ごとの区切りの点からカメラまで [m]、w: カメラの高さ [m]
   range: vec4f,   // x: near, y: zNear, z: zFar, w: log(zFar/zNear)
   misc: vec4f,    // x: strength, y: cityGlow, z: screenW, w: screenH
 };
@@ -70,17 +66,17 @@ fn csInject(@builtin(global_invocation_id) gid: vec3u) {
   let dMid = sliceDist(f32(gid.z));
   let rel = v * dMid;
   let up = p.nup.xyz;
-  // 地球曲率補正を含めた地表からの高度 [m]
+  // 地表からの高さ [m]（地球の丸みで遠くほど高くなる分も入れる）
   let alt = max(p.ngrid.w + dot(rel, up) + (dMid * dMid) / (2.0 * 6371000.0), 0.0);
 
   let pw = (rel + p.ngrid.xyz) * 0.0014 + vec3f(p.nup.w * 0.015, p.nup.w * 0.008, 0.0);
   let n3 = 0.65 + 0.7 * noise3(pw);
   let heightFalloff = exp(-alt / 220.0) + 0.08 * exp(-alt / 950.0);
   let city = p.misc.y;
-  // nightHaze() に重ねても遠景の山が潰れない控えめな減衰係数
+  // 夜気の濃さ（nightHaze() に重ねても遠くの山がつぶれないよう、薄くする）
   let sigma = (0.000010 + 0.000013 * city) * heightFalloff * n3 * p.misc.x;
 
-  // 画面上の周囲・下方の発光ホットスポットをユークリッド距離で拾い、上空へ光のドームを注入する
+  // まわりの画面で光っている所のうち、この箱と距離の近いものの色を拾い、上空へ広げる（光のドーム）
   let scr = vec2i(p.misc.zw);
   let cpx = vec2i(uv * p.misc.zw);
   let stepPx = max(scr / vec2i(${FX}, ${FY}), vec2i(2));
@@ -109,8 +105,8 @@ fn csInject(@builtin(global_invocation_id) gid: vec3u) {
   }
   localGlow /= max(wsum, 1.0);
 
-  // 都心は控えめな暖かいアンバー、郊外・海・山は深い紺の夜気
-  let ambientTint = mix(vec3f(0.004, 0.007, 0.015), vec3f(0.017, 0.011, 0.008), city);
+  // 夜気そのものの色は、街の中でも地平線の夜空に近い青みのある灰色にする（暖かい色は光のドームだけから）
+  let ambientTint = mix(vec3f(0.004, 0.007, 0.015), vec3f(0.008, 0.010, 0.017), city);
   let domeAlt = exp(-alt / 360.0);
   let inScatter = (ambientTint * (0.45 + 0.9 * city) + localGlow * 0.45 * domeAlt) * sigma;
 
@@ -192,7 +188,7 @@ fn unproject(px: vec2i, d: f32) -> vec3f {
   let d0 = textureLoad(depth, px, 0);
   let uv = (vec2f(px) + 0.5) / p.misc.zw;
 
-  // csInject と同じユークリッド距離を使い、空（zFar）と遠景の境界に不連続な段差を出さない
+  // csInject と同じ、カメラからの距離で箱を引く（空は 24 km 先にする）ので、空と遠くの地面の境目に段がつかない
   var sceneDist = p.range.z;
   if (d0 > 1e-6) {
     let p3 = unproject(px, d0);

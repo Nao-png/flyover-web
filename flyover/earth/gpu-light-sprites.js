@@ -1,14 +1,11 @@
-// WebGPU 版のビューア（gpu.html）の夜景用 3D 独立ライトスプライト（GPU インスタンシング＋線形合成レンズグレア）。
-//
-// 3 パス構成:
-// 1. csExtract（Compute, 32x32 画素タイルごとに強発光点光源を抽出）:
-//    水面マスク（maskTex.a > 0.90）で水面上の反射画素を確実に除外しつつ、8 近傍との局所コントラストと
-//    平坦面除外条件を満たす鋭い点光源（街灯・航空灯・車のライト）の 3D 位置・色・強さを抽出する。
-// 2. vsSprite / fsSprite（Render, drawIndirect による線形 rgba16float 加算描画）:
-//    sRGB への直接加算によるハロー膨張を防ぐため、線形 HDR テクスチャへ 3D ビルボード（白芯＋細い 6 条スター＋
-//    微かな横アナモルフィック筋、ソフト深度遮蔽付き）を加算描画する。
-// 3. fsComp（Fragment, フル解像度線形合成）:
-//    ソフトニー圧縮を掛けて元の画面と線形空間で合成し、出力テクスチャへ書き出す（shot() にもそのまま渡せる）。
+// WebGPU 版のビューア（gpu.html）の夜景の、点の明かりのきらめき（白い芯、細い 6 本の光の筋、かすかな横の筋）。
+// 1. 画面を 32 x 32 画素の区画に分け、区画ごとに、まわり 8 画素よりはっきり明るい小さな明かり（街灯・航空障害灯・
+//    車の明かり）を 1 つ選び、位置（奥行きから戻す）・色・強さを取る。広く白い面や明かりの密集した帯は選ばない。
+//    映り込みを足す前の画面のアルファ（1 - 水面）を見て、水面に映った明かりは選ばない（csExtract）
+// 2. 選んだ明かりの数だけ、その位置に画面に向けた四角を描き、きらめきを浮動小数点の画像へ線形の値で足していく
+//    （8 ビットの画面に直接足すと光が膨らむので）。建物の陰に入ったものは奥行きで滑らかに消す（vsSprite・fsSprite）
+// 3. 足したきらめきを、強すぎる所ほど抑えて（上を丸めて）、元の画面に線形の値で足す（fsComp）。
+//    出力は別の画像なので、スクリーンショット（shot()）でもそのまま後ろのにじみ・光芒へ渡せる
 'use strict';
 function makeLightSprites(device, format) {
   const TILE = 32;
@@ -65,7 +62,7 @@ fn csExtract(
       if (px.x < size.x && px.y < size.y) {
         let d = textureLoad(depth, px, 0);
         if (d > 1e-6) {
-          // 反射前のアルファ（1 - 水面）で水面上の映り込みを除外する
+          // 映り込みを足す前のアルファ（1 - 水面）で、水面に映った明かりを除く
           let ma = textureLoad(maskTex, px, 0).a;
           if (ma > 0.90) {
             let c4 = textureLoad(src, px, 0);
@@ -119,7 +116,7 @@ fn csExtract(
       if (nPeak > wgPeak[0] * 0.78) { flatCount += 1u; }
     }
     let contrast = wgPeak[0] - surround;
-    // 周囲 8 近傍に対して鋭く突出した点光源だけを残し、広い白い面や密集帯を除外する
+    // まわり 8 画素よりはっきり明るい小さな明かりだけを残す（広く白い面や密集した帯は除く）
     if (contrast > 0.30 && flatCount <= 3u) {
       let dist = length(wgPos[0]);
       let distFade = 1.0 - smoothstep(1400.0, 3200.0, dist);
@@ -188,7 +185,7 @@ struct V {
 @fragment fn fsSprite(i: V) -> @location(0) vec4f {
   let r = length(i.local);
   if (r > 1.0) { discard; }
-  // ソフト深度遮蔽: 建物の裏に隠れたスプライトは滑らかに消す
+  // 建物の陰に入ったきらめきは、奥行きの差で滑らかに消す
   let px = clamp(vec2i(i.pos.xy), vec2i(0), vec2i(p.size.xy) - 1);
   let sd = textureLoad(depth, px, 0);
   let occ = 1.0 - smoothstep(i.refDepth * 1.02, i.refDepth * 1.12, sd);

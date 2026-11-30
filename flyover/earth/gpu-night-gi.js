@@ -1,17 +1,12 @@
-// WebGPU 版のビューア（gpu.html）の夜景用 Screen-Space GI（街明かりの間接光）＋
-// Clustered Tiled 3D Point Lights（タイル分割 3D 点光源）。
-//
-// 3 パス構成:
-// 1. csExtract（Compute, 16x16 画素タイルごとに代表 3D 点光源を抽出）:
-//    描画済み夜景フレームと逆 Z 深度バッファから、水面や空を除いた発光体（窓・街灯・ネオン・車のライト）の
-//    3D 位置とフラックス重み付き色を GPU ストレージバッファへ格納する。
-// 2. fsGI（Fragment, ハーフ解像度 rgba16float）:
-//    ±1 画素の深度勾配から復元した 3D 法線 N とシルエット減衰を使い、(a) 近傍 5x5 クラスタの 3D 点光源による
-//    ラップ拡散＋距離減衰ライティング と、(b) 8 方向×4 ステップの Screen-Space GI を計算する。
-//    α チャンネルには生深度ではなく対数距離 log2(dist) を格納し、f16 での遠景精度劣化を防ぐ。
-// 3. fsComp（Fragment, フル解像度）:
-//    厳格な対数距離バイラテラルフィルタ（3x3）で建物の輪郭から夜空へ光が滲まないようにアップサンプリングし、
-//    植生（川岸の草木）の反射率を抑えたうえで厳密非負の加算合成を行う（α の 1 - 水面は保持）。
+// WebGPU 版のビューア（gpu.html）の夜景の、街明かりが壁や路面を照らす光（間接光）。画面に描いたものから求める。
+// 1. 画面を 16 x 16 画素の区画に分け、区画ごとに一番強く光っている所（窓・街灯・ネオン・車の明かり。水面と空は除く）の
+//    位置（奥行きから戻す）と、光の強さで重みをつけた色を 1 つ選ぶ（csExtract）
+// 2. 縦横半分の大きさで、画素ごとに面の向きを奥行きの差から求め（上下左右 1 画素。空と接する輪郭では弱める）、
+//    (a) まわり 5 x 5 区画で選んだ明かりから届く光と、(b) 画面の上を 8 方向に 4 歩ずつ進んで拾う、まわりの明るい面から
+//    はね返る光を足す（fsGI）。アルファには距離の log2 を入れておく（16 ビットの浮動小数点でも遠くの距離がつぶれない）
+// 3. 元の大きさに戻すとき、距離の log2 が近い画素だけを混ぜ（3 x 3）、建物の輪郭から夜空へ光がにじまないようにする。
+//    暗い所にだけ、足しすぎないよう上限（線形で 0.035）をつけて足す。木や草（緑の強い画素）は照り返しを弱める（fsComp）
+// アルファ（1 - 水面）はそのまま残す
 'use strict';
 function makeNightGI(device, format) {
   const TILE = 16;
@@ -169,7 +164,7 @@ struct NormalInfo {
   edgeFade: f32,
 };
 
-// ±1 画素の深度勾配からエッジ跨ぎを避けて 3D 法線 N を復元し、空隣接シルエットを検知して減衰させる
+// 上下左右 1 画素の奥行きの差から面の向き N を求める（差の小さい側を使い、輪郭をまたがない）。空と接する輪郭では弱める
 fn reconNormal(px: vec2i, d0: f32, p0: vec3f) -> NormalInfo {
   let dR = depthAt(px + vec2i(1, 0));
   let dL = depthAt(px - vec2i(1, 0));
@@ -193,7 +188,7 @@ fn reconNormal(px: vec2i, d0: f32, p0: vec3f) -> NormalInfo {
   if (!(dX > 1e-6) || !(dY > 1e-6)) {
     return NormalInfo(fallback, 0.2);
   }
-  // 左右または上下のどちらも大きな深度段差（シルエット境界）にある場合も減衰
+  // 左右とも、または上下とも奥行きが大きく変わる所（輪郭）でも弱める
   let jumpX = abs(dX - d0) > d0 * 0.25;
   let jumpY = abs(dY - d0) > d0 * 0.25;
   let edgeFade = select(1.0, 0.2, skyAdj || jumpX || jumpY);
@@ -237,7 +232,7 @@ fn hash2(q: vec2f) -> f32 {
   let ni = reconNormal(px, d0, p0);
   let N = ni.n;
 
-  // ---- (A) Clustered Tiled 3D Point Lights: 近傍 5x5 クラスタの 3D 点光源を評価 ----
+  // (a) まわり 5 x 5 区画で選んだ明かりから届く光
   let tx0 = px.x / ${TILE};
   let ty0 = px.y / ${TILE};
   let tilesX = i32(p.size.z);
@@ -266,14 +261,14 @@ fn hash2(q: vec2f) -> f32 {
     }
   }
 
-  // ---- (B) Screen-Space GI: 8 方向 × 4 ステップの色付き間接バウンス光 ----
+  // (b) 画面の上を 8 方向に 4 歩ずつ進んで拾う、まわりの明るい面からはね返る光
   let rnd = hash2(vec2f(px) + vec2f(13.7, 29.3));
   let baseAng = rnd * 6.2831853;
   var gi = vec3f(0.0);
   let nDirs = 8;
   let nSteps = 4;
   for (var dir = 0; dir < nDirs; dir++) {
-    let ang = baseAng + f32(dir) * 0.78539816; // 45 deg
+    let ang = baseAng + f32(dir) * 0.78539816; // 45°
     let dir2 = vec2f(cos(ang), sin(ang));
     var stepPx = 4.0 + rnd * 2.5;
     for (var st = 0; st < nSteps; st++) {
@@ -287,7 +282,7 @@ fn hash2(q: vec2f) -> f32 {
       let sp3 = unproject(sp, sd);
       let dv = sp3 - p0;
       let d2 = dot(dv, dv);
-      if (!(d2 > 2.25 && d2 < 8100.0)) { continue; } // 1.5m 〜 90m
+      if (!(d2 > 2.25 && d2 < 8100.0)) { continue; } // 1.5〜90 m
       let L = dv * inverseSqrt(d2);
       let ndl = clamp((dot(N, L) + 0.08) / 1.08, 0.0, 1.0);
       if (!(ndl > 0.01)) { continue; }
@@ -363,9 +358,9 @@ fn unproject(px: vec2i, d: f32) -> vec3f {
   let bounce = max(acc / wsum, vec3f(0.0));
   let baseLin = pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2));
   let baseLum = dot(baseLin, vec3f(0.2126, 0.7152, 0.0722));
-  // 既に強く光っている窓や光源には足しすぎず、暗い壁や路地に色付き間接光を乗せる
+  // 明るく光っている窓や明かりには足さず、暗い壁や路地にだけ足す
   let darkMask = (1.0 - smoothstep(0.08, 0.35, baseLum)) * (1.0 - water);
-  // 川岸などの植生は色相増幅せず反射率を抑え、通常の壁・路面はニュートラル反射率で受光する
+  // 川岸の木や草（緑の強い画素）は照り返しを弱める（色は強めない）
   let greenDom = smoothstep(0.02, 0.14, (c4.g - max(c4.r, c4.b)) / max(c4.g, 0.04));
   let surfK = mix(0.28, 0.08, greenDom);
   let addLin = clamp(bounce * surfK * darkMask, vec3f(0.0), vec3f(0.035));

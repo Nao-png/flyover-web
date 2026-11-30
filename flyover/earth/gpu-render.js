@@ -3196,10 +3196,10 @@ const reflectNight = NIGHT && params.get('reflect') !== '0'
 const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
 // 映った明かり（明るい画素）の割合（?reflectLight=、0 で Fresnel のまま）
 const REFLECT_LIGHT = clamp(num('reflectLight', 0.6), 0, 1);
-// 夜景の 3D ボリューメトリック・フロクセルフォグ（gpu-volfog.js）。?volfog=0 で使わない、?volfog=1.5 などで濃さ（既定 1）
+// 夜景の 3D の霧と光のドーム（gpu-volfog.js）。?volfog=0 で使わない、?volfog=1.5 などで濃さ（既定 1）
 const VOL_FOG = NIGHT && params.get('volfog') !== '0' ? Math.max(num('volfog', 1), 0) : 0;
 const volFog = VOL_FOG > 0 && typeof makeVolFog === 'function' ? makeVolFog(device, format) : null;
-// 夜景の 3D 独立ライトスプライト（gpu-light-sprites.js）。?sprites=0 で使わない、?sprites=1.5 などで強さ（既定 1）
+// 夜景の点の明かりのきらめき（gpu-light-sprites.js）。?sprites=0 で使わない、?sprites=1.5 などで強さ（既定 1）
 const LIGHT_SPRITES = NIGHT && params.get('sprites') !== '0' ? Math.max(num('sprites', 1), 0) : 0;
 const lightSprites = LIGHT_SPRITES > 0 && typeof makeLightSprites === 'function' ? makeLightSprites(device, format) : null;
 // 映り込みのパスに渡す値（frameData と同じ区切りの点と時刻）
@@ -3536,7 +3536,7 @@ function render() {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
       const sunR = godraySun(frame.vp);
       let src = sceneTex;
-      // 夜景の間接光・水面の映り込み・3D 霧・ライトスプライト
+      // 夜景の間接光・水面の映り込み・3D の霧・点の明かりのきらめき
       if (nightGI) src = nightGI.apply(enc, src, depthTex, SAMPLES > 1, W, H, giU(frame, W, H));
       if (reflectNight) src = reflectNight.apply(enc, src, depthTex, SAMPLES > 1, W, H, waveView, waveSampler, reflectU(frame, W, H));
       if (volFog) src = volFog.apply(enc, src, depthTex, SAMPLES > 1, W, H, volFogU(frame, W, H));
