@@ -1,0 +1,311 @@
+// WebGPU 版のビューア（gpu.html）の夜景用 3D ボリューメトリック・フロクセルフォグ（Volumetric Froxel Fog）。
+//
+// 3 パス構成（128 x 72 x 48 の 3D 視錐台ボクセルグリッド）:
+// 1. csInject（Compute, 128x72x48）:
+//    指数深度スライスごとに 3D 位置と高度を計算し、地表付近の湿った夜気（指数高度減衰＋3D ドリフトノイズ）に、
+//    描画済み夜景フレームの発光ホットスポット（繁華街・競技場・幹線道路・タワー）から立ち上る色付き散乱光
+//    （光のドーム・光の柱）と都市光害を注入する。
+// 2. csAccum（Compute, 128x72 レイを奥行き 0..47 へ積分）:
+//    Beer-Lambert 則で前面から背面へ透過率（transmittance）と累積散乱光（in-scattering）を積分し、
+//    3D テクスチャへ格納する。
+// 3. fsApply（Fragment, フル解像度）:
+//    各画素の逆 Z 深度から連続スライス座標を求め、3D テクスチャをハードウェア線形補間（trilinear）で引いて
+//    元の画面へ合成する（アルファの 1 - 水面は保持して後段の gpu-reflect.js へ渡す）。
+'use strict';
+function makeVolFog(device, format) {
+  const FX = 128, FY = 72, FZ = 48;
+  const VOL_FMT = 'rgba16float';
+
+  const injectCode = /* wgsl */`
+struct P {
+  ivp: mat4x4f,
+  nup: vec4f,     // xyz: up, w: time [s]
+  ngrid: vec4f,   // xyz: camOffset from 20km grid, w: camAlt [m]
+  range: vec4f,   // x: near, y: zNear, z: zFar, w: log(zFar/zNear)
+  misc: vec4f,    // x: strength, y: cityGlow, z: screenW, w: screenH
+};
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var depth: DEPTH_T;
+@group(0) @binding(2) var<uniform> p: P;
+@group(0) @binding(3) var volRaw: texture_storage_3d<rgba16float, write>;
+
+fn hash3(q: vec3f) -> f32 {
+  var x = fract(q * 0.1031);
+  x += dot(x, x.yzx + 33.33);
+  return fract((x.x + x.y) * x.z);
+}
+
+fn noise3(q: vec3f) -> f32 {
+  let i = floor(q);
+  var f = fract(q);
+  f = f * f * (3.0 - 2.0 * f);
+  let n00 = mix(hash3(i + vec3f(0.0, 0.0, 0.0)), hash3(i + vec3f(1.0, 0.0, 0.0)), f.x);
+  let n10 = mix(hash3(i + vec3f(0.0, 1.0, 0.0)), hash3(i + vec3f(1.0, 1.0, 0.0)), f.x);
+  let n01 = mix(hash3(i + vec3f(0.0, 0.0, 1.0)), hash3(i + vec3f(1.0, 0.0, 1.0)), f.x);
+  let n11 = mix(hash3(i + vec3f(0.0, 1.0, 1.0)), hash3(i + vec3f(1.0, 1.0, 1.0)), f.x);
+  return mix(mix(n00, n10, f.y), mix(n01, n11, f.y), f.z);
+}
+
+fn sliceDist(s: f32) -> f32 {
+  return p.range.y * exp(s * p.range.w / ${FZ}.0);
+}
+
+fn rayDir(uv: vec2f) -> vec3f {
+  let ndc = vec4f(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 0.5, 1.0);
+  let h = p.ivp * ndc;
+  return normalize(h.xyz / h.w);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn csInject(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= ${FX}u || gid.y >= ${FY}u || gid.z >= ${FZ}u) { return; }
+
+  let uv = (vec2f(gid.xy) + 0.5) / vec2f(${FX}.0, ${FY}.0);
+  let v = rayDir(uv);
+  let dMid = sliceDist(f32(gid.z) + 0.5);
+  let rel = v * dMid;
+  let up = p.nup.xyz;
+  let alt = max(p.ngrid.w + dot(rel, up), 0.0);
+
+  // 湿った夜気の 3D 密度: 地表付近（0〜260m）に溜まり、緩やかに漂うノイズでムラを出す
+  let pw = (rel + p.ngrid.xyz) * 0.0014 + vec3f(p.nup.w * 0.015, p.nup.w * 0.008, 0.0);
+  let n3 = 0.65 + 0.7 * noise3(pw);
+  let heightFalloff = exp(-alt / 260.0) + 0.18 * exp(-alt / 1400.0);
+  let city = p.misc.y;
+  let sigma = (0.000045 + 0.000035 * city) * heightFalloff * n3 * p.misc.x;
+
+  // 画面上の近傍 3x3 から発光ホットスポット（街明かり・ネオン・競技場・タワー）を拾い、
+  // その 3D 距離の周囲と上空のフロクセルへ立体的な光のドーム・光の柱を注入する
+  let scr = vec2i(p.misc.zw);
+  let cpx = vec2i(uv * p.misc.zw);
+  let stepPx = max(scr / vec2i(${FX}, ${FY}), vec2i(2));
+  var localGlow = vec3f(0.0);
+  var wsum = 0.0;
+
+  for (var oy = -1; oy <= 1; oy++) {
+    for (var ox = -1; ox <= 1; ox++) {
+      let sp = clamp(cpx + vec2i(ox, oy) * stepPx, vec2i(0), scr - 1);
+      let sd = textureLoad(depth, sp, 0);
+      if (sd <= 0.0) { continue; }
+      let sceneDist = p.range.x / sd;
+      // 現在のフロクセルが発光体と近い奥行き（前後 260m 以内）にあるほど強く散乱
+      let dz = abs(dMid - sceneDist);
+      let prox = exp(-(dz * dz) / (220.0 * 220.0 + dMid * dMid * 0.015));
+      if (prox < 0.02) { continue; }
+      let sc = pow(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(2.2));
+      let lum = dot(sc, vec3f(0.2126, 0.7152, 0.0722));
+      let emit = max(lum - 0.12, 0.0) / max(lum, 1e-4);
+      let w = select(0.5, 1.0, ox == 0 && oy == 0) * prox;
+      localGlow += sc * (emit * w);
+      wsum += w;
+    }
+  }
+  localGlow /= max(wsum, 1.0);
+
+  // 都心は暖かいアンバーの光害、海や山は深い紺の夜気
+  let ambientTint = mix(vec3f(0.016, 0.024, 0.048), vec3f(0.068, 0.042, 0.024), city);
+  let domeAlt = exp(-alt / 340.0);
+  let inScatter = (ambientTint * (0.45 + 1.1 * city) + localGlow * 0.55 * domeAlt) * sigma;
+
+  textureStore(volRaw, vec3i(gid), vec4f(inScatter, sigma));
+}`;
+
+  const accumCode = /* wgsl */`
+struct P {
+  ivp: mat4x4f,
+  nup: vec4f,
+  ngrid: vec4f,
+  range: vec4f,
+  misc: vec4f,
+};
+@group(0) @binding(0) var volRaw: texture_3d<f32>;
+@group(0) @binding(1) var<uniform> p: P;
+@group(0) @binding(2) var volAccum: texture_storage_3d<rgba16float, write>;
+
+fn sliceDist(s: f32) -> f32 {
+  return p.range.y * exp(s * p.range.w / ${FZ}.0);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn csAccum(@builtin(global_invocation_id) gid: vec3u) {
+  if (gid.x >= ${FX}u || gid.y >= ${FY}u) { return; }
+  var accum = vec3f(0.0);
+  var trans = 1.0;
+  var prevD = p.range.y;
+
+  for (var z = 0; z < ${FZ}; z++) {
+    let nextD = sliceDist(f32(z + 1));
+    let ds = max(nextD - prevD, 0.1);
+    prevD = nextD;
+
+    let cell = textureLoad(volRaw, vec3i(i32(gid.x), i32(gid.y), z), 0);
+    let scatter = cell.rgb;
+    let sigma = max(cell.a, 0.0);
+    let sliceT = exp(-sigma * ds);
+    let integ = (scatter - scatter * sliceT) / max(sigma, 1e-6);
+    accum += trans * integ;
+    trans *= sliceT;
+
+    textureStore(volAccum, vec3i(i32(gid.x), i32(gid.y), z), vec4f(accum, trans));
+  }
+}`;
+
+  const applyCode = /* wgsl */`
+struct P {
+  ivp: mat4x4f,
+  nup: vec4f,
+  ngrid: vec4f,
+  range: vec4f,
+  misc: vec4f,
+};
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var depth: DEPTH_T;
+@group(0) @binding(2) var volAccum: texture_3d<f32>;
+@group(0) @binding(3) var volSamp: sampler;
+@group(0) @binding(4) var<uniform> p: P;
+
+struct V { @builtin(position) pos: vec4f };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
+  let q = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
+  return V(vec4f(q * 2.0 - 1.0, 0.0, 1.0));
+}
+
+@fragment fn fsApply(i: V) -> @location(0) vec4f {
+  let px = vec2i(i.pos.xy);
+  let c4 = textureLoad(src, px, 0);
+  let d0 = textureLoad(depth, px, 0);
+  let uv = (vec2f(px) + 0.5) / p.misc.zw;
+
+  let sceneDist = select(p.range.z, clamp(p.range.x / max(d0, 1e-6), p.range.y, p.range.z), d0 > 0.0);
+  let sz = clamp(log(sceneDist / p.range.y) / p.range.w, 0.0, 1.0);
+  let fog = textureSampleLevel(volAccum, volSamp, vec3f(uv, sz), 0.0);
+
+  let baseLin = pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2));
+  // 空（深度 0）は地平線の散乱光だけ控えめに重ね、建物の手前は透過率と散乱光を物理合成
+  let skyAtten = select(0.45, 1.0, d0 > 0.0);
+  let outLin = baseLin * mix(1.0, fog.a, skyAtten) + fog.rgb * skyAtten;
+  return vec4f(pow(max(outLin, vec3f(0.0)), vec3f(1.0 / 2.2)), c4.a);
+}`;
+
+  const volSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
+  const accMod = device.createShaderModule({ code: accumCode });
+  const accLayout = device.createBindGroupLayout({ entries: [
+    { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: { viewDimension: '3d' } },
+    { binding: 1, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+    { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: VOL_FMT, viewDimension: '3d' } }] });
+  const accPipe = device.createComputePipeline({
+    layout: device.createPipelineLayout({ bindGroupLayouts: [accLayout] }),
+    compute: { module: accMod, entryPoint: 'csAccum' } });
+
+  const pipes = {};
+  const forMs = ms => {
+    const k = ms ? 'ms' : 'one';
+    if (pipes[k]) return pipes[k];
+    const dt = ms ? 'texture_depth_multisampled_2d' : 'texture_depth_2d';
+
+    const injMod = device.createShaderModule({ code: injectCode.replace('DEPTH_T', dt) });
+    const injLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.COMPUTE, texture: {} },
+      { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'depth', multisampled: ms } },
+      { binding: 2, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
+      { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: VOL_FMT, viewDimension: '3d' } }] });
+    const injPipe = device.createComputePipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [injLayout] }),
+      compute: { module: injMod, entryPoint: 'csInject' } });
+
+    const appMod = device.createShaderModule({ code: applyCode.replace('DEPTH_T', dt) });
+    const appLayout = device.createBindGroupLayout({ entries: [
+      { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: {} },
+      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', multisampled: ms } },
+      { binding: 2, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: '3d' } },
+      { binding: 3, visibility: GPUShaderStage.FRAGMENT, sampler: {} },
+      { binding: 4, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
+    const appPipe = device.createRenderPipeline({
+      layout: device.createPipelineLayout({ bindGroupLayouts: [appLayout] }),
+      vertex: { module: appMod, entryPoint: 'vs' },
+      fragment: { module: appMod, entryPoint: 'fsApply', targets: [{ format }] },
+      primitive: { topology: 'triangle-list' } });
+
+    return (pipes[k] = { injLayout, injPipe, appLayout, appPipe });
+  };
+
+  // 3D フロクセルテクスチャは画面サイズ非依存なので 1 組を共有
+  const volRaw = device.createTexture({ size: [FX, FY, FZ], dimension: '3d', format: VOL_FMT,
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+  const volAccum = device.createTexture({ size: [FX, FY, FZ], dimension: '3d', format: VOL_FMT,
+    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING });
+  const volRawView = volRaw.createView({ dimension: '3d' });
+  const volAccumView = volAccum.createView({ dimension: '3d' });
+
+  const makeOut = (w, h) => {
+    const tex = device.createTexture({ size: [w, h], format,
+      usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    const ubuf = device.createBuffer({ size: 128, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const accBG = device.createBindGroup({ layout: accLayout, entries: [
+      { binding: 0, resource: volRawView }, { binding: 1, resource: { buffer: ubuf } }, { binding: 2, resource: volAccumView }] });
+    const o = { w, h, tex, texView: tex.createView(), ubuf, accBG };
+    o.destroy = () => { tex.destroy(); ubuf.destroy(); };
+    return o;
+  };
+
+  const outs = [];
+  const outFor = (w, h) => {
+    const hit = outs.find(o => o.w === w && o.h === h);
+    if (hit) return hit;
+    if (outs.length >= 2) outs.shift().destroy();
+    const o = makeOut(w, h);
+    outs.push(o);
+    return o;
+  };
+
+  function apply(enc, src, depthTex, ms, w, h, u, own) {
+    const P = forMs(ms), o = own || outFor(w, h);
+    const zNear = Math.max(u.near, 15.0), zFar = 16000.0;
+    const f = new Float32Array(32);
+    f.set(u.ivp, 0);
+    f.set(u.nup, 16);
+    f.set([u.ngrid[0], u.ngrid[1], u.ngrid[2], u.camAlt], 20);
+    f.set([u.near, zNear, zFar, Math.log(zFar / zNear)], 24);
+    f.set([u.strength, u.cityGlow, w, h], 28);
+    device.queue.writeBuffer(o.ubuf, 0, f);
+
+    const srcView = src.createView();
+    const dView = depthTex.createView({ aspect: 'depth-only' });
+
+    // Pass 1: 3D Froxel 密度・都市光散乱の注入
+    const p1 = enc.beginComputePass();
+    p1.setPipeline(P.injPipe);
+    p1.setBindGroup(0, device.createBindGroup({ layout: P.injLayout, entries: [
+      { binding: 0, resource: srcView }, { binding: 1, resource: dView },
+      { binding: 2, resource: { buffer: o.ubuf } }, { binding: 3, resource: volRawView }] }));
+    p1.dispatchWorkgroups(FX / 8, FY / 8, FZ);
+    p1.end();
+
+    // Pass 2: Froxel 奥行き積分（Beer-Lambert）
+    const p2 = enc.beginComputePass();
+    p2.setPipeline(accPipe);
+    p2.setBindGroup(0, o.accBG);
+    p2.dispatchWorkgroups(FX / 8, FY / 8, 1);
+    p2.end();
+
+    // Pass 3: フル解像度への 3D 線形補間合成
+    const p3 = enc.beginRenderPass({ colorAttachments: [{ view: o.texView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+    p3.setPipeline(P.appPipe);
+    p3.setBindGroup(0, device.createBindGroup({ layout: P.appLayout, entries: [
+      { binding: 0, resource: srcView }, { binding: 1, resource: dView },
+      { binding: 2, resource: volAccumView }, { binding: 3, resource: volSamp },
+      { binding: 4, resource: { buffer: o.ubuf } }] }));
+    p3.draw(3);
+    p3.end();
+
+    return o.tex;
+  }
+
+  function applyOnce(enc, src, depthTex, ms, w, h, u) {
+    const o = makeOut(w, h);
+    apply(enc, src, depthTex, ms, w, h, u, o);
+    return o;
+  }
+
+  return { apply, applyOnce };
+}
