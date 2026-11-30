@@ -1742,9 +1742,17 @@ function sunShadowFit(fly, nf) {
 // 影の地図を描く（行列と描くタイルが前と同じなら描かない）。n: 地面のタイルの数（一様な値の並びで建物はその後ろ）
 function sunShadowDraw(enc, fly, n, nf, ts) {
   if (!sunShadowPipe || !sunShadow.m) return false;
-  let key = Array.from(sunShadow.m).join();
-  for (let j = 0; j < nf; j++) key += ',' + fly[j].t.key + ':' + fly[j].mask + ':' + fly[j].t.model.prims.length;
-  if (key === sunShadow.key) return false;  sunShadow.key = key;
+  let same = sunShadow._m && sunShadow._nf === nf;
+  if (same) for (let i = 0; i < 16; i++) if (sunShadow._m[i] !== sunShadow.m[i]) { same = false; break; }
+  if (same && sunShadow._tk) for (let j = 0; j < nf; j++) {
+    const o = j * 3;
+    if (sunShadow._tk[o] !== fly[j].t.key || sunShadow._tk[o + 1] !== fly[j].mask || sunShadow._tk[o + 2] !== fly[j].t.model.prims.length) { same = false; break; }
+  }
+  if (same) return false;
+  if (!sunShadow._m) sunShadow._m = new Float32Array(16);
+  sunShadow._m.set(sunShadow.m); sunShadow._nf = nf;
+  if (!sunShadow._tk || sunShadow._tk.length < nf * 3) sunShadow._tk = new Array(nf * 3);
+  for (let j = 0; j < nf; j++) { const o = j * 3; sunShadow._tk[o] = fly[j].t.key; sunShadow._tk[o + 1] = fly[j].mask; sunShadow._tk[o + 2] = fly[j].t.model.prims.length; }
   device.queue.writeBuffer(sunShadowVP, 0, sunShadow.m);
   const pass = enc.beginRenderPass({ colorAttachments: [],
     depthStencilAttachment: { view: sunShadowView, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 },
@@ -3211,8 +3219,10 @@ function oitTextures(w, h, samples) {
     usage: GPUTextureUsage.RENDER_ATTACHMENT | (n === 1 ? GPUTextureUsage.TEXTURE_BINDING : 0) });
   const o = { accum: mk('rgba16float', 1), reveal: mk('r16float', 1) };
   if (samples > 1) { o.accumMS = mk('rgba16float', samples); o.revealMS = mk('r16float', samples); }
+  o.accumView = o.accum.createView(); o.revealView = o.reveal.createView();
+  if (samples > 1) { o.accumMSView = o.accumMS.createView(); o.revealMSView = o.revealMS.createView(); }
   o.bind = device.createBindGroup({ layout: oitPipe.getBindGroupLayout(0), entries: [
-    { binding: 0, resource: o.accum.createView() }, { binding: 1, resource: o.reveal.createView() }] });
+    { binding: 0, resource: o.accumView }, { binding: 1, resource: o.revealView }] });
   o.destroy = () => [o.accum, o.reveal, o.accumMS, o.revealMS].forEach(t => t && t.destroy());
   return o;
 }
@@ -3253,12 +3263,15 @@ function drawScene(enc, frame, t, timestamps) {
     const pc = enc.beginRenderPass({ colorAttachments: [{ view: sk.write, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
       timestampWrites: tsBegin ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined });
     pc.setPipeline(cloudPipe);
-    pc.setBindGroup(0, device.createBindGroup({ layout: cloudPassLayout, entries: [...noiseResources,
-      { binding: 16, resource: sk.hist }, { binding: 17, resource: { buffer: c.sky.uni } }] }));
+    c.sky._pcBG = c.sky._pcBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudPassLayout, entries: [...noiseResources,
+      { binding: 16, resource: c.sky.views[idx] }, { binding: 17, resource: { buffer: c.sky.uni } }] }));
+    c.sky._skyBG = c.sky._skyBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudLayout, entries: [
+      { binding: 10, resource: c.sky.views[idx] }, { binding: 11, resource: cloudSampler }] }));
+    const skIdx = sk.write === c.sky.views[0] ? 0 : 1;
+    pc.setBindGroup(0, c.sky._pcBG[1 - skIdx]);
     pc.setBindGroup(1, groupMain); pc.draw(3);
     pc.end();
-    skyGroup = device.createBindGroup({ layout: cloudLayout, entries: [
-      { binding: 10, resource: sk.write }, { binding: 11, resource: cloudSampler }] });
+    skyGroup = c.sky._skyBG[skIdx];
     // カメラが地上 600 m（いちばん低い雲の層の底の少し下）より高いときは、地面や建物の手前の雲も
     cloudOverNow = geodetic(cam.pos)[2] > 600 ? { c, camKey, ready } : null;
   }
@@ -3287,9 +3300,9 @@ function drawScene(enc, frame, t, timestamps) {
   const o = t.oit, ms = t.ms;
   const p2 = enc.beginRenderPass({
     colorAttachments: [
-      { view: (ms ? o.accumMS : o.accum).createView(), resolveTarget: ms ? o.accum.createView() : undefined,
+      { view: ms ? o.accumMSView : o.accumView, resolveTarget: ms ? o.accumView : undefined,
         loadOp: 'clear', storeOp: ms ? 'discard' : 'store', clearValue: [0, 0, 0, 1] },
-      { view: (ms ? o.revealMS : o.reveal).createView(), resolveTarget: ms ? o.reveal.createView() : undefined,
+      { view: ms ? o.revealMSView : o.revealView, resolveTarget: ms ? o.revealView : undefined,
         loadOp: 'clear', storeOp: ms ? 'discard' : 'store', clearValue: [0, 0, 0, 0] }],
     depthStencilAttachment: { view: t.depth, depthReadOnly: true, stencilReadOnly: true },
   });
@@ -3302,8 +3315,10 @@ function drawScene(enc, frame, t, timestamps) {
   if (overView) {
     const p4 = enc.beginRenderPass({ colorAttachments: [{ view: t.out, loadOp: 'load', storeOp: 'store' }] });
     p4.setPipeline(cloudCompPipe);
-    p4.setBindGroup(0, device.createBindGroup({ layout: cloudCompLayout, entries: [
-      { binding: 20, resource: overView }, { binding: 11, resource: cloudSampler }] }));
+    const ovc = cloudOverNow.c.over;
+    ovc._compBG = ovc._compBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudCompLayout, entries: [
+      { binding: 20, resource: ovc.views[idx] }, { binding: 11, resource: cloudSampler }] }));
+    p4.setBindGroup(0, ovc._compBG[overView === ovc.views[0] ? 0 : 1]);
     p4.setBindGroup(1, groupMain); p4.draw(3);
     p4.end();
   }
