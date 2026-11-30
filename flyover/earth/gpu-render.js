@@ -1077,9 +1077,7 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     if (tz <= tm) { face = 0.75; }                            // 奥の壁
     else if (ty <= tm) { face = select(0.3, 1.25, vy > 0.0); }  // 天井（明るい）か床（暗い）
     let room = face * (1.2 - 0.6 * clamp(tm * vz / 5.0, 0.0, 1.0));
-    let glassF = pow(1.0 - max(dot(-v, n), 0.0), 4.0);
-    let glassRefl = mix(vec3f(0.018, 0.028, 0.055), vec3f(0.055, 0.042, 0.03), 0.5 * city) * glassF * wall * glass;
-    win += col * on * wall * glass * grid * (0.5 + 0.9 * lum) * 1.2 * mix(room * 1.3, 2.5, blur) + glassRefl;
+    win = col * on * wall * glass * grid * (0.5 + 0.9 * lum) * 1.2 * mix(room * 1.3, 2.5, blur);
   }
   // ---- マンションの外廊下: 各階の廊下の天井の照明が、横一列に途切れず連なる暖かい光の帯になる（上から見た日本の夜景で目立つ）。
   // 街の中の建物（30 m の区画）の 35% を外廊下のある建物とし、建物ごとに決めた 1 つの向き（東西南北）の壁だけに、
