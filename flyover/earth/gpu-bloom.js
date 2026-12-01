@@ -4,7 +4,7 @@
 'use strict';
 // photo が true なら（夜景）、写真らしい仕上げも足す: 明るい点から縦横と斜めに伸びる光の筋（スター）、画面の四隅を少し暗くする
 // 周辺減光、ごく弱い粒子のノイズ（スマホで撮った夜景に近い見え方に）
-function makeBloom(device, format, photo = false) {
+function makeBloom(device, format, photo = false, hdr = false, aces = true) {
   const LEVELS = 6, HDR = 'rgba16float';
   const code = /* wgsl */`
 struct P { texel: vec2f, threshold: f32, strength: f32 };
@@ -25,9 +25,9 @@ fn box4(uv: vec2f) -> vec3f {
   return (textureSample(src, samp, uv + vec2f(-d.x, -d.y)).rgb + textureSample(src, samp, uv + vec2f(d.x, -d.y)).rgb
         + textureSample(src, samp, uv + vec2f(-d.x, d.y)).rgb + textureSample(src, samp, uv + vec2f(d.x, d.y)).rgb) * 0.25;
 }
-// 最初の段: 画面（sRGB）を線形に戻し、明るさが threshold を超えた分だけを残す（なめらかに）
+// 最初の段: 線形の明るさが threshold を超えた分だけを残す（なめらかに）
 @fragment fn fsPre(i: V) -> @location(0) vec4f {
-  let c = pow(box4(i.uv), vec3f(2.2));
+  let c = ${hdr ? 'min(max(box4(i.uv), vec3f(0.0)), vec3f(12.0))' : 'pow(box4(i.uv), vec3f(2.2))'};
   let b = max(c.r, max(c.g, c.b));
   let k = clamp(b - p.threshold * 0.5, 0.0, p.threshold);
   let soft = k * k / (2.0 * p.threshold + 1e-4);
@@ -46,12 +46,12 @@ fn box4(uv: vec2f) -> vec3f {
   return vec4f(c / 16.0, 1.0);
 }
 // にじみのうち、とても明るい所（光の筋のもと）
-fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0).rgb - vec3f(1.0), vec3f(0.0)); }
-// 画面に重ねる: 線形の値で足して sRGB に戻す
+fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0).rgb - vec3f(${hdr ? '1.5' : '1.0'}), vec3f(0.0)); }
+// 画面に重ねる: 線形の値で足す。浮動小数点の形式で描いたときは、ここで明るさの曲線をかけてから画面の色に戻す
 @fragment fn fsComp(i: V) -> @location(0) vec4f {
-  let c = pow(textureSample(src, samp, i.uv).rgb, vec3f(2.2));
+  let c = ${hdr ? 'max(textureSample(src, samp, i.uv).rgb, vec3f(0.0))' : 'pow(textureSample(src, samp, i.uv).rgb, vec3f(2.2))'};
   let b = textureSample(bloom, samp, i.uv).rgb;
-  var o = c + b * p.strength;${photo ? `
+  var o = c + b * p.strength${hdr ? ' * 0.28' : ''};${photo ? `
   // 光の筋: 縦横 4 本と斜め 4 本。3 画素ずつ離れた 8 点を、遠いほど弱く足す
   var star = vec3f(0.0);
   for (var k = 1; k <= 8; k++) {
@@ -61,14 +61,21 @@ fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0)
     star += (hot(i.uv + dx) + hot(i.uv - dx) + hot(i.uv + dy) + hot(i.uv - dy)) * w;
     star += (hot(i.uv + (dx + dy) * 0.7) + hot(i.uv - (dx + dy) * 0.7) + hot(i.uv + (dx - dy) * 0.7) + hot(i.uv - (dx - dy) * 0.7)) * w * 0.4;
   }
-  o += star * 0.03;
+  o += star * ${hdr ? '0.015' : '0.03'};
   // 周辺減光（四隅で 3 割ほど暗く）
   let r = length((i.uv - 0.5) * vec2f(1.0, 0.85)) * 1.45;
-  o *= 1.0 - 0.3 * pow(clamp(r, 0.0, 1.0), 2.5);
+  o *= 1.0 - 0.3 * pow(clamp(r, 0.0, 1.0), 2.5);` : ''}${hdr ? `
+  let oy = dot(o, vec3f(0.2126, 0.7152, 0.0722));
+  o = mix(o, vec3f(oy), smoothstep(2.5, 10.0, oy) * 0.45);
+  o = ${aces ? 'clamp((o * (2.51 * o + 0.03)) / (o * (2.43 * o + 0.59) + 0.14), vec3f(0.0), vec3f(1.0))' : '1.0 - exp(-o)'};` : ''}${photo ? `
   // 粒子のノイズ（画素ごとに決まった値。暗い所ほど目立たないよう、明るさの平方根に比べる）
   let n = fract(sin(dot(floor(i.pos.xy), vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;
-  o += n * 0.006 * (0.2 + sqrt(dot(o, vec3f(0.299, 0.587, 0.114))));` : ''}
-  return vec4f(pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2)), 1.0);
+  o += n * 0.006 * (0.2 + sqrt(dot(max(o, vec3f(0.0)), vec3f(0.299, 0.587, 0.114))));` : ''}
+  var srgb = pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2));${hdr && photo ? `
+  let ny = dot(srgb, vec3f(0.2126, 0.7152, 0.0722));
+  let nk = 1.0 - smoothstep(0.02, 0.1, ny);
+  srgb = srgb * mix(vec3f(1.0), vec3f(0.8, 0.95, 1.3), nk) + vec3f(0.0, 0.006, 0.014) * nk;` : ''}
+  return vec4f(srgb, 1.0);
 }`;
   const module = device.createShaderModule({ code });
   const layout = device.createBindGroupLayout({ entries: [

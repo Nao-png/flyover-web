@@ -7,7 +7,7 @@
 // 3. 足したきらめきを、強すぎる所ほど抑えて（上を丸めて）、元の画面に線形の値で足す（fsComp）。
 //    出力は別の画像なので、スクリーンショット（shot()）でもそのまま後ろのにじみ・光芒へ渡せる
 'use strict';
-function makeLightSprites(device, format) {
+function makeLightSprites(device, format, hdr = false) {
   const TILE = 32;
   const HDR = 'rgba16float';
 
@@ -66,9 +66,9 @@ fn csExtract(
           let ma = textureLoad(maskTex, px, 0).a;
           if (ma > 0.90) {
             let c4 = textureLoad(src, px, 0);
-            let lin = pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2));
+            let lin = ${hdr ? 'max(c4.rgb, vec3f(0.0))' : 'pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2))'};
             let peak = max(lin.r, max(lin.g, lin.b));
-            if (peak > 0.72 && peak > bestV) {
+            if (peak > ${hdr ? '2.2' : '0.72'} && peak > bestV) {
               let p3 = unproject(px, d);
               let d2 = dot(p3, p3);
               if (d2 > 0.25 && d2 < 1e8) {
@@ -100,7 +100,7 @@ fn csExtract(
     workgroupBarrier();
   }
 
-  if (lidx == 0u && wgPeak[0] > 0.72) {
+  if (lidx == 0u && wgPeak[0] > ${hdr ? '2.2' : '0.72'}) {
     let cpx = wgPx[0];
     var surround = 0.0;
     var flatCount = 0u;
@@ -110,23 +110,24 @@ fn csExtract(
     );
     for (var k = 0; k < 8; k++) {
       let sp = clamp(cpx + offs[k], vec2i(0), size - 1);
-      let sc = pow(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(2.2));
+      let sc = ${hdr ? 'max(textureLoad(src, sp, 0).rgb, vec3f(0.0))' : 'pow(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(2.2))'};
       let nPeak = max(sc.r, max(sc.g, sc.b));
       surround += nPeak * 0.125;
       if (nPeak > wgPeak[0] * 0.78) { flatCount += 1u; }
     }
     let contrast = wgPeak[0] - surround;
     // まわり 8 画素よりはっきり明るい小さな明かりだけを残す（広く白い面や密集した帯は除く）
-    if (contrast > 0.30 && flatCount <= 3u) {
+    if (contrast > ${hdr ? '1.2' : '0.30'} && flatCount <= 3u) {
       let dist = length(wgPos[0]);
       let distFade = 1.0 - smoothstep(1400.0, 3200.0, dist);
       if (distFade > 0.02) {
         let slot = atomicAdd(&drawArgs[1], 1u);
         if (slot < u32(p.misc.w)) {
           let resK = clamp(p.size.y / 1080.0, 0.75, 2.5);
-          let pxRad = clamp(mix(13.0, 5.0, smoothstep(80.0, 1800.0, dist)) * (0.65 + 0.55 * contrast) * resK, 4.0, 16.0 * resK);
-          let inten = clamp(contrast * 1.1, 0.12, 1.4) * p.misc.y * distFade;
-          sprites[slot] = Sprite(wgPos[0], pxRad, wgCol[0], inten);
+          let pxRad = clamp(mix(13.0, 5.0, smoothstep(80.0, 1800.0, dist)) * (0.65 + 0.55 * ${hdr ? 'min(contrast * 0.35, 1.5)' : 'contrast'}) * resK, 4.0, 16.0 * resK);
+          let inten = ${hdr ? 'clamp((contrast - 1.2) * 0.55 + 0.35, 0.3, 2.2)' : 'clamp(contrast * 1.1, 0.12, 1.4)'} * p.misc.y * distFade;
+          let spCol = ${hdr ? 'wgCol[0] / max(wgPeak[0], 1.0)' : 'wgCol[0]'};
+          sprites[slot] = Sprite(wgPos[0], pxRad, spCol, inten);
         }
       }
     }
@@ -216,10 +217,10 @@ struct V { @builtin(position) pos: vec4f };
   let px = vec2i(i.pos.xy);
   let c4 = textureLoad(src, px, 0);
   let spRaw = max(textureLoad(spriteTex, px, 0).rgb, vec3f(0.0));
-  let sp = spRaw / (vec3f(1.0) + spRaw * 0.6);
-  let baseLin = pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2));
+  let sp = spRaw / (vec3f(1.0) + spRaw * ${hdr ? '0.35' : '0.6'});
+  let baseLin = ${hdr ? 'max(c4.rgb, vec3f(0.0))' : 'pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2))'};
   let outLin = baseLin + sp;
-  return vec4f(pow(max(outLin, vec3f(0.0)), vec3f(1.0 / 2.2)), c4.a);
+  return vec4f(${hdr ? 'outLin' : 'pow(max(outLin, vec3f(0.0)), vec3f(1.0 / 2.2))'}, c4.a);
 }`;
 
   const compMod = device.createShaderModule({ code: compCode });

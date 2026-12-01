@@ -6,7 +6,7 @@
 // 3. 画素ごとにその距離の箱を引き、元の色 x 抜ける割合 + 霧の光 にする（fsApply）。空も地面も同じ距離の求め方と
 //    同じ式で混ぜるので（空は 24 km 先）、山の稜線と夜空の境目に段がつかない。アルファ（1 - 水面）はそのまま残す
 'use strict';
-function makeVolFog(device, format) {
+function makeVolFog(device, format, hdr = false) {
   const FX = 128, FY = 72, FZ = 48;
   const VOL_FMT = 'rgba16float';
 
@@ -95,9 +95,9 @@ fn csInject(@builtin(global_invocation_id) gid: vec3u) {
       let dz = abs(dMid - sceneDist);
       let prox = exp(-(dz * dz) / (240.0 * 240.0 + dMid * dMid * 0.02));
       if (prox < 0.02) { continue; }
-      let sc = pow(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(2.2));
+      let sc = ${hdr ? 'min(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(6.0))' : 'pow(max(textureLoad(src, sp, 0).rgb, vec3f(0.0)), vec3f(2.2))'};
       let lum = dot(sc, vec3f(0.2126, 0.7152, 0.0722));
-      let emit = max(lum - 0.08, 0.0) / max(lum, 1e-4);
+      let emit = max(lum - ${hdr ? '0.25' : '0.08'}, 0.0) / max(lum, 1e-4);
       let w = select(0.55, 1.0, ox == 0 && oy == 0) * prox;
       localGlow += sc * (emit * w);
       wsum += w;
@@ -106,7 +106,7 @@ fn csInject(@builtin(global_invocation_id) gid: vec3u) {
   localGlow /= max(wsum, 1.0);
 
   // 夜気そのものの色は、街の中でも地平線の夜空に近い青みのある灰色にする（暖かい色は光のドームだけから）
-  let ambientTint = mix(vec3f(0.004, 0.007, 0.015), vec3f(0.008, 0.010, 0.017), city);
+  let ambientTint = ${hdr ? 'mix(vec3f(0.008, 0.013, 0.026), vec3f(0.014, 0.017, 0.028), city)' : 'mix(vec3f(0.004, 0.007, 0.015), vec3f(0.008, 0.010, 0.017), city)'};
   let domeAlt = exp(-alt / 360.0);
   let inScatter = (ambientTint * (0.45 + 0.9 * city) + localGlow * 0.45 * domeAlt) * sigma;
 
@@ -201,9 +201,9 @@ fn unproject(px: vec2i, d: f32) -> vec3f {
   let wz = (sz * (${FZ}.0 - 1.0) + 0.5) / ${FZ}.0;
   let fog = textureSampleLevel(volAccum, volSamp, vec3f(uv, wz), 0.0);
 
-  let baseLin = pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2));
+  let baseLin = ${hdr ? 'max(c4.rgb, vec3f(0.0))' : 'pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2))'};
   let outLin = baseLin * fog.a + fog.rgb;
-  return vec4f(pow(max(outLin, vec3f(0.0)), vec3f(1.0 / 2.2)), c4.a);
+  return vec4f(${hdr ? 'max(outLin, vec3f(0.0))' : 'pow(max(outLin, vec3f(0.0)), vec3f(1.0 / 2.2))'}, c4.a);
 }`;
 
   const volSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge', addressModeW: 'clamp-to-edge' });
