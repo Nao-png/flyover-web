@@ -148,8 +148,11 @@ const NIGHT_T = {
 };
 // 動く車の光（夜景のとき。?traffic=0 で止める）。動かすために、止まっていても 0.1 秒ごとに描き直す
 const TRAFFIC = params.get('traffic') !== '0';
-// 画面を浮動小数点の形式（rgba16float）に描いて 1 を超える明るさを残す。?hdr=0 で前の 8 ビットの形式と比べる
-const HDR = params.get('hdr') !== '0';
+// ?light= のない昼の apple（Apple マップの色合いそのもの）。前と同じ描き方のまま変えない（浮動小数点の画面・新しい雲の影・
+// 霧の変更を使わない）
+const PLAIN_APPLE = !light && (look === 'apple' || !ATMOSPHERE);
+// 画面を浮動小数点の形式（rgba16float）に描いて 1 を超える明るさを残す（PLAIN_APPLE のときは使わない）。?hdr=0 で前の 8 ビットの形式と比べる
+const HDR = params.get('hdr') !== '0' && !PLAIN_APPLE;
 const HDR_NIGHT = NIGHTLIKE && HDR;
 // 光のにじみ（gpu-bloom.js）。夜は既定で強く、昼は 1 を超える強い照り返しにだけ控えめに使う。?bloom=0 で使わない
 const BLOOM_EXPLICIT = params.get('bloom') !== null;
@@ -226,7 +229,7 @@ const NIGHT_SKY_WGSL = !NIGHT ? '' : /* wgsl */`
 const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
 // 雲を出すか（画面のボタンと C キーで切り替える。選んだものはブラウザーに取っておく）
 let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } catch (e) { return true; } })();
-const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
+const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
 // ライトアップする塔: [緯度, 経度, 地面の楕円体高 [m], 高さ [m], 根元の半分の幅 [m], 上の半分の幅 [m], 色]。
 // 東京タワーは夜、下から橙の光で照らす（ランドマークライト）。塔の形（下が広く上が細い）に入る面を光らせる
 // 地面の楕円体高は、メッシュの地面を拾って測った値（海の高さ 18 m + ジオイド高 38 m ほど。前は 20 m で、35 m 高く
@@ -318,6 +321,8 @@ fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.5
 // 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。
 // 写真の色 c（sRGB）の日なた（lit）の所だけ、青い空の光が残るように暗くする（写真にもとからある濃い日かげには二重に掛けない）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
+  // 色合いが apple の間は前のまま（線形で 3 割ほどまで、色は変えずに暗くする）
+  if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
   let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
   let photoLit = smoothstep(0.10, 0.34, y) * (1.0 - smoothstep(0.03, 0.11, c.b - c.r) * (1.0 - smoothstep(0.25, 0.45, y)));
   let s = (1.0 - cs) * clamp(lit, 0.0, 1.0) * photoLit;
@@ -3785,7 +3790,17 @@ Object.assign(GE, {
   redraw: () => { dirty = true; }, rendered: () => rendered,
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
-  look: () => look, setLook: name => { look = name; try { localStorage.setItem('look', name); } catch (e) { /* */ } dirty = true; },
+  look: () => look, setLook: name => {
+    look = name; try { localStorage.setItem('look', name); } catch (e) { /* */ }
+    // apple と google で画面の形式（HDR）が変わるときは、読み込み直して描き方を作り直す（?look= があれば書き換える）
+    if (params.get('hdr') !== '0' && !light && ATMOSPHERE && (name === 'google') !== HDR) {
+      // （?look= がないときは同じ URL になり、# の後ろだけの移動とみなされて読み込み直さないので reload）
+      const u = new URL(location.href);
+      if (u.searchParams.has('look')) { u.searchParams.set('look', name); location.replace(u.href); } else location.reload();
+      return;
+    }
+    dirty = true;
+  },
   atmosphere: ATMOSPHERE, mode2D: false,
   pending: () => active + flyActive + uploads.length + groundUploads.length, shooting: () => !!shooting,
   stats: () => ({ gpuMs, cpuMs, drawMode, atmo: atmoInfo, clouds: cloudInfo, season: { ...seasonStat }, hevcDecode: { ...hevcStat }, ...stats, groundTiles: loadedCount, flyModels, flyActive, uploads: uploads.length, groundUploads: groundUploads.length, upSubmits, active,

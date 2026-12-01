@@ -48,8 +48,9 @@ const CLOUD_FRAME = (() => {
 
 // coverage: 雲の量（takram の coverage。0〜1、既定 0.3）。返すのは WGSL: fns（関数と、雲の画像のバインディング。
 // どのモジュールにも入れる）、sky（fsSky の中で、L に太陽まで足したあとに入れる文）、shadowCS（影の地図を作る
-// 計算シェーダー）、genCS（ノイズを作る計算シェーダー）
-function gpuCloudWGSL(coverage, hdr = false) {
+// 計算シェーダー）、genCS（ノイズを作る計算シェーダー）。keepApple が true なら、色合いが apple の間（fr.cam0.w が 1）は霧を
+// 前のまま（濃さ 0.03 /km と前の重ね方）にする（?light= のない昼の apple は Apple マップの色合いのまま変えない）
+function gpuCloudWGSL(coverage, hdr = false, keepApple = false) {
   const v3 = a => `vec3f(${a.map(x => x.toFixed(6)).join(', ')})`;
   const fns = /* wgsl */`
 // ---------------------------------------------------------------- 決まった値（takram の既定。長さは km）
@@ -421,8 +422,13 @@ fn cloudMarch(v: vec3f, ndc: vec2f, pix: vec2f, tMax: f32, frame: f32, sky: bool
   // 茶色い帯）。まわりの空の光を散らす霧は、後ろの空より暗くはならない
   var hzc = clHaze(cam, v, hz, cosT, sl);
   let skyR = skyRadiance(cam, v, sun).l * nightCamK;
-  let hzCol = max(hzc.rgb * nightCamK, skyR * hzc.a);
-  c = vec4f(c.rgb * (1.0 - hzc.a) + hzCol, c.a * (1.0 - hzc.a) + hzc.a);
+  if (CL_OLD_HAZE && fr.cam0.w < 1.5) {
+    hzc = vec4f(max(hzc.rgb * nightCamK, skyR), hzc.a);
+    c = vec4f(mix(c.rgb, hzc.rgb, hzc.a), c.a * (1.0 - hzc.a) + hzc.a);
+  } else {
+    let hzCol = max(hzc.rgb * nightCamK, skyR * hzc.a);
+    c = vec4f(c.rgb * (1.0 - hzc.a) + hzCol, c.a * (1.0 - hzc.a) + hzc.a);
+  }
   // 雲の向こうの空にも光芒（空の光を、影に入った分だけ減らす。空に重ねるときの隠れる割合に入れる）
   if (sl > 0.0) {
     let lum = vec3f(0.2126, 0.7152, 0.0722);
@@ -472,11 +478,12 @@ fn clGroundLight(p: vec3f) -> mat2x3f {
 // rgb: 霧の光、a: 霧で隠れる割合。影に入った長さ sl の分は、太陽の光を散らさない
 const CL_HAZE_DENSITY = 0.012;  // [1/km]（takram は 3e-5 /m。大気のかすみと重なって平野がにごったので、その 0.4 倍）
 const CL_HAZE_EXP = 1.0;        // [1/km]
+const CL_OLD_HAZE = ${keepApple};   // apple の間は前の霧（上の keepApple）
 fn clHaze(cam: vec3f, v: vec3f, maxD: f32, cosT: f32, sl: f32) -> vec4f {
   let modulation = remapC(CL_COVERAGE, 0.2, 0.4);
   let camH = length(cam) - BOTTOM;
   if (camH * modulation < 0.0 || maxD <= 0.0) { return vec4f(0.0); }
-  let density = modulation * CL_HAZE_DENSITY * exp(-camH * CL_HAZE_EXP);
+  let density = modulation * select(CL_HAZE_DENSITY, 0.03, CL_OLD_HAZE && fr.cam0.w < 1.5) * exp(-camH * CL_HAZE_EXP);
   if (density < 1e-4) { return vec4f(0.0); }
   // カメラの真上の向きと、地平線での向きを、視線の向きで混ぜる（地面の近くはカメラの、空は地平線の）
   let nO = normalize(cam);
