@@ -6,6 +6,8 @@
 //    はね返る光を足す（fsGI）。アルファには距離の log2 を入れておく（16 ビットの浮動小数点でも遠くの距離がつぶれない）
 // 3. 元の大きさに戻すとき、距離の log2 が近い画素だけを混ぜ（3 x 3）、建物の輪郭から夜空へ光がにじまないようにする。
 //    暗い所にだけ、足しすぎないよう上限（線形で 0.035）をつけて足す。木や草（緑の強い画素）は照り返しを弱める（fsComp）
+// 画面を浮動小数点の形式で描いたとき（?hdr=0 でないとき）も、拾う明かりの明るさは 1 までにする（1 を超える強い明かりを
+// そのまま使うと、屋上の赤い灯のまわりなどに区画の形の四角いむらが出た）
 // アルファ（1 - 水面）はそのまま残す
 'use strict';
 function makeNightGI(device, format, hdr = false) {
@@ -64,7 +66,7 @@ fn csExtract(
         if (d > 1e-6) {
           let c4 = textureLoad(src, px, 0);
           if (c4.a > 0.85) {
-            let lin = ${hdr ? 'min(max(c4.rgb, vec3f(0.0)), vec3f(6.0))' : 'pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2))'};
+            let lin = ${hdr ? 'min(max(c4.rgb, vec3f(0.0)), vec3f(1.0))' : 'pow(max(c4.rgb, vec3f(0.0)), vec3f(2.2))'};
             let lum = dot(lin, vec3f(0.2126, 0.7152, 0.0722));
             let exc = max(lum - ${hdr ? '0.28' : '0.16'}, 0.0);
             if (exc > 0.0) {
@@ -286,7 +288,7 @@ fn hash2(q: vec2f) -> f32 {
       let L = dv * inverseSqrt(d2);
       let ndl = clamp((dot(N, L) + 0.08) / 1.08, 0.0, 1.0);
       if (!(ndl > 0.01)) { continue; }
-      let sc = ${hdr ? 'min(max(s4.rgb, vec3f(0.0)), vec3f(4.0))' : 'pow(max(s4.rgb, vec3f(0.0)), vec3f(2.2))'};
+      let sc = ${hdr ? 'min(max(s4.rgb, vec3f(0.0)), vec3f(1.0))' : 'pow(max(s4.rgb, vec3f(0.0)), vec3f(2.2))'};
       let lum = dot(sc, vec3f(0.2126, 0.7152, 0.0722));
       let emit = max(lum - ${hdr ? '0.22' : '0.12'}, 0.0) / max(lum, 1e-4);
       let falloff = 1.0 / (1.0 + d2 * 0.008);

@@ -47,7 +47,7 @@ fn box4(uv: vec2f) -> vec3f {
 }
 // にじみのうち、とても明るい所（光の筋のもと）
 fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0).rgb - vec3f(${hdr ? '1.5' : '1.0'}), vec3f(0.0)); }
-// 画面に重ねる: 線形の値で足し、HDR のときはここでトーンマップして sRGB に戻す
+// 画面に重ねる: 線形の値で足す。浮動小数点の形式で描いたときは、ここで明るさの曲線をかけてから画面の色に戻す
 @fragment fn fsComp(i: V) -> @location(0) vec4f {
   let c = ${hdr ? 'max(textureSample(src, samp, i.uv).rgb, vec3f(0.0))' : 'pow(textureSample(src, samp, i.uv).rgb, vec3f(2.2))'};
   let b = textureSample(bloom, samp, i.uv).rgb;

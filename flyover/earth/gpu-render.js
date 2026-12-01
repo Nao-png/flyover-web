@@ -147,12 +147,12 @@ const NIGHT_T = {
 };
 // 動く車の光（夜景のとき。?traffic=0 で止める）。動かすために、止まっていても 0.1 秒ごとに描き直す
 const TRAFFIC = params.get('traffic') !== '0';
-// 夜の描き方を使う光（夜景と夕暮れ）の線形 HDR（rgba16float）描画。?hdr=0 で従来の 8-bit 描画と比べる
+// 夜の描き方を使う光（夜景と夕暮れ）では、画面を浮動小数点の形式（rgba16float）に描いて 1 を超える明るさを残す。?hdr=0 で前の 8 ビットの形式と比べる
 const HDR_NIGHT = NIGHTLIKE && params.get('hdr') !== '0';
 // 光のにじみ（gpu-bloom.js）。夜は既定で使う。?bloom=0 で使わない、?bloom=1 で昼も。?bloom=0.5 などで強さ（既定 1）
 const BLOOM = params.get('bloom') === null ? NIGHTLIKE : params.get('bloom') !== '0';
 const BLOOM_STRENGTH = num('bloom', 0) > 0 && params.get('bloom') !== '1' ? num('bloom', 1) : 1;
-const BLOOM_THRESHOLD = HDR_NIGHT ? 1.0 : NIGHTLIKE ? 0.4 : 0.2;   // 線形 HDR では 1.0 超の強い光源だけににじみを掛ける
+const BLOOM_THRESHOLD = HDR_NIGHT ? 1.0 : NIGHTLIKE ? 0.4 : 0.2;   // 浮動小数点の形式では、1 を超える強い明かりだけににじみを掛ける
 // 画面の上の光芒（gpu-godrays.js）。昼と朝夕に使う（夜は使わない）。?godrays=0 で使わない、?godrays=1 などで強さ（既定 0.35。
 // 太陽が隠れていないときは光芒が太陽のまわりの光のかたまりになり、大気の太陽のまわりの明るさと重なるので控えめに）
 const GODRAYS = NIGHTLIKE ? 0 : Math.max(num('godrays', 0.35), 0);
@@ -1060,7 +1060,7 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     let r = nightHash(run);
     let r2 = nightHash(run + vec3f(17.0, 31.0, 7.0));
     let fine = nightHash(vec3f(fl, floor(e / 1.6), floor(nn / 1.6)));
-    // 個別窓単位（2.2 m 刻み）の消灯・明るさムラで、大きな均一ブロックを割る
+    // 窓 1 枚ずつ（2.2 m ごと）に消したり明るさを変えたりして、同じ明るさの大きな四角に見えないようにする
     let paneH = nightHash(vec3f(fl, floor(e / 2.2), floor(nn / 2.2) + 59.0));
     let paneMul = mix(select(mix(0.45, 1.25, paneH), select(0.06, mix(0.3, 1.3, paneH), paneH > 0.25), b2 < 0.7), 1.0, blur);
     // 高層ビルの暗い機械室階（12〜17 階おきに 1 階分をほぼ消灯）と、1〜2 階の暖かいロビー
@@ -1079,12 +1079,12 @@ fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, r
     var col = mix(vec3f(0.84, 0.92, 1.0), vec3f(1.0, 0.95, 0.86), ct);                // オフィス（昼光色〜温白色）
     if (b2 < 0.7) {
       col = mix(vec3f(1.0, 0.68, 0.36), vec3f(1.0, 0.88, 0.66), ct);                  // 住まい・ホテル（電球色〜暖白）
-      if (paneH > 0.97) { col = vec3f(0.55, 0.72, 1.0) * 0.55; }                      // まれに青い画面光
+      if (paneH > 0.97) { col = vec3f(0.55, 0.72, 1.0) * 0.55; }                      // まれにテレビやパソコンの青い光
     }
     col = mix(col, vec3f(1.0, 0.85, 0.64), lobby * 0.75);
     let fx = fract(gx);
     let fy = fract(gy);
-    // 窓上部の半下ろしブラインド／左右カーテンの遮光ムラ（近くだけ）
+    // 窓の上のブラインドや左右のカーテンで、光をところどころさえぎる（近くだけ）
     let blindH = mix(0.35, 0.88, nightHash(vec3f(fl, floor(e / 3.0), floor(nn / 3.0) + 73.0)));
     let curt = select(1.0, select(1.0, 0.35, abs(fx - 0.5) > 0.32), b2 < 0.7 && paneH < 0.45);
     let blind = mix((1.0 - 0.55 * smoothstep(blindH, blindH + 0.14, fy)) * curt, 1.0, blur);
@@ -3226,7 +3226,7 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 let animTex = null;
 const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE, HDR_NIGHT, ATMO.aces) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, format) : null;
-// ?bloom=0 のとき用の線形 HDR → トーンマップ＋sRGB 変換パイプライン
+// ?bloom=0 のとき、浮動小数点の画面に明るさの曲線をかけて画面の色に戻すパイプライン
 const hdrTonePipe = HDR_NIGHT && !bloom ? (() => {
   const m = device.createShaderModule({ code: /* wgsl */`
 @group(0) @binding(0) var samp: sampler;
@@ -3315,7 +3315,7 @@ function resize() {
   if (fastTex) fastTex.destroy();
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
-  // にじみ・HDR 変換などを足すときは、いったんこの画像に描いてから画面に重ねる
+  // にじみや明るさの曲線などを足すときは、いったんこの画像に描いてから画面に重ねる
   sceneTex = HDR_NIGHT || bloom || godrays || reflectNight || nightGI || volFog || lightSprites ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
