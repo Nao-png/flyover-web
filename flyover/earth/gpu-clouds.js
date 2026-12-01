@@ -421,8 +421,8 @@ fn cloudMarch(v: vec3f, ndc: vec2f, pix: vec2f, tMax: f32, frame: f32, sky: bool
   // 茶色い帯）。まわりの空の光を散らす霧は、後ろの空より暗くはならない
   var hzc = clHaze(cam, v, hz, cosT, sl);
   let skyR = skyRadiance(cam, v, sun).l * nightCamK;
-  hzc = vec4f(max(hzc.rgb * nightCamK, skyR), hzc.a);
-  c = vec4f(mix(c.rgb, hzc.rgb, hzc.a), c.a * (1.0 - hzc.a) + hzc.a);
+  let hzCol = max(hzc.rgb * nightCamK, skyR * hzc.a);
+  c = vec4f(c.rgb * (1.0 - hzc.a) + hzCol, c.a * (1.0 - hzc.a) + hzc.a);
   // 雲の向こうの空にも光芒（空の光を、影に入った分だけ減らす。空に重ねるときの隠れる割合に入れる）
   if (sl > 0.0) {
     let lum = vec3f(0.2126, 0.7152, 0.0722);
@@ -470,7 +470,7 @@ fn clGroundLight(p: vec3f) -> mat2x3f {
 }
 // 霧（takram の approximateHaze）: 高さとともに指数で薄くなる霧を、視線に沿って式で積む。雲の量が 0.2〜0.4 で濃くなる。
 // rgb: 霧の光、a: 霧で隠れる割合。影に入った長さ sl の分は、太陽の光を散らさない
-const CL_HAZE_DENSITY = 0.03;   // [1/km]（takram は 3e-5 /m）
+const CL_HAZE_DENSITY = 0.012;  // [1/km]（Bruneton の混合層もやと重なるので控えめに）
 const CL_HAZE_EXP = 1.0;        // [1/km]
 fn clHaze(cam: vec3f, v: vec3f, maxD: f32, cosT: f32, sl: f32) -> vec4f {
   let modulation = remapC(CL_COVERAGE, 0.2, 0.4);
@@ -504,8 +504,8 @@ fn cloudAerial(rel: vec3f) -> Aer {
   if (sr.x >= 0.0 && sr.y > sr.x) { sl = clShadowLength(cam + v * sr.x, v, sr.y - sr.x, 0.5); }
   let a = aerialAtSL(rel, sl);
   let hzc = clHaze(cam, v, dist, dot(fr.sun.xyz, v), sl);
-  let hs = hzc.rgb * fr.balance.rgb * fr.balance.w;
-  return Aer(a.t * (1.0 - hzc.a), a.s * (1.0 - hzc.a) + hs * hzc.a);
+  let hs = max(hzc.rgb, vec3f(0.0)) * fr.balance.rgb * fr.balance.w;
+  return Aer(a.t * (1.0 - hzc.a), a.s * (1.0 - hzc.a) + hs);
 }
 
 // ---------------------------------------------------------------- 描く仕組み（このビューアのもの）

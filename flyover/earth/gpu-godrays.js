@@ -6,9 +6,9 @@
 // Ray（kuwacom）のシェーダーの調べで知った組み立て（空の画素 x 角度の重みのマスク、3 回の入れ子の放射状のぼかし）を、
 // 論文から書いたもの（コードは使っていない）
 'use strict';
-function makeGodrays(device, format) {
+function makeGodrays(device, format, hdr = false) {
   // 角度の重みの広がり（画面の高さに対する割合）と、取り出す明るさのしきい値（線形の値）
-  const TAPS = 8, LOW = 'rgba16float', MASK_WIDTH = 0.15, MASK_LUM = 0.7;
+  const TAPS = 8, LOW = 'rgba16float', MASK_WIDTH = 0.15, MASK_LUM = hdr ? 1.1 : 0.7;
   const code = /* wgsl */`
 // sun: 太陽の画面の位置（uv）と、w に全体の強さ（0 なら足さない）。span: このパスでぼかす長さ（太陽までの距離に対する割合）。
 // mask: 角度の重みの広がり（画面の高さに対する割合）、画面の縦横比、取り出す明るさのしきい値
@@ -34,7 +34,7 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     let o = vec2f(f32(k & 1) - 0.5, f32(k >> 1) - 0.5) * 2.0;
     let px = clamp(vec2i(i.uv * full + o), vec2i(0), vec2i(full) - 1);
     let sky = select(0.0, 1.0, DEPTH_LOAD(px) == 0.0);
-    c += pow(textureLoad(src, px, 0).rgb, vec3f(2.2)) * sky;
+    c += ${hdr ? 'min(max(textureLoad(src, px, 0).rgb, vec3f(0.0)), vec3f(12.0))' : 'pow(textureLoad(src, px, 0).rgb, vec3f(2.2))'} * sky;
   }
   c *= 0.25;
   // 太陽のまわりの明るい空だけ（明るさが p.mask.z を超えた分）。一様な空まで取ると、筋にならず全体が白くかすんだ
@@ -55,9 +55,11 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
 }
 // 3: 元の画面に足す
 @fragment fn fsComp(i: V) -> @location(0) vec4f {
-  let c = pow(textureSample(src, samp, i.uv).rgb, vec3f(2.2));
+  ${hdr ? `let c = max(textureSample(src, samp, i.uv).rgb, vec3f(0.0));
   let r = textureSample(rays, samp, i.uv).rgb;
-  return vec4f(pow(max(c + r * p.sun.w, vec3f(0.0)), vec3f(1.0 / 2.2)), 1.0);
+  return vec4f(max(c + r * p.sun.w, vec3f(0.0)), 1.0);` : `let c = pow(textureSample(src, samp, i.uv).rgb, vec3f(2.2));
+  let r = textureSample(rays, samp, i.uv).rgb;
+  return vec4f(pow(max(c + r * p.sun.w, vec3f(0.0)), vec3f(1.0 / 2.2)), 1.0);`}
 }`;
   const variant = ms => device.createShaderModule({ code: code
     .replace('DEPTH_T', ms ? 'texture_depth_multisampled_2d' : 'texture_depth_2d')
