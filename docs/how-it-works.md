@@ -245,6 +245,7 @@ python scripts/serve.py out                                          # http://lo
 | `scripts/export.py` | 取得から書き出しまで |
 | `scripts/serve.py` | 書き出した一式を手元で配るだけのサーバー |
 | `scripts/compare_go.py` | Go 版との照合 |
+| `scripts/check_look.py` | WebGPU 版の apple の色合いが記録した見た目のままかの確認（記録は `tests/data/look_reference.json`） |
 | `flyover/client.py` | Apple への要求（設定ファイル、地域の選択、認証、タイルの取得） |
 | `flyover/c3m.py`、`edgebreaker.py`、`huffman.py`、`_fast.py` | C3M の読み取りと展開（`_fast.py` は numba で速くした版） |
 | `flyover/r3d.py` | 新しい Flyover（style 98、R3D）のメッシュとスプラットの読み取り |
@@ -258,7 +259,8 @@ python scripts/serve.py out                                          # http://lo
 | `flyover/earth/native-wasm.js`、`native.wasm`、`flyover/_native_wasm.c` | その展開の一部の WebAssembly 版（`clang --target=wasm32` で作る。作り方は `_native_wasm.c` の先頭） |
 | `flyover/earth/gpu-bloom.js` | WebGPU 版の光のにじみ（夜景） |
 | `flyover/earth/gpu-godrays.js` | WebGPU 版の画面の上の光芒 |
-| `flyover/earth/gpu-reflect.js` | WebGPU 版の夜の水面の映り込み |
+| `flyover/earth/gpu-reflect.js` | WebGPU 版の水面の映り込み（夜と、昼の google・`?light=`） |
+| `flyover/earth/gpu-day-look.js` | WebGPU 版の昼の google と `?light=` のために足した描き方（浮動小数点の画面のかすみ、雲の影、木の重ね方、高さで変えるかすみ、昼の映り込み）。`?light=` のない昼の apple では使わない |
 | `flyover/earth/gpu-clouds.js` | WebGPU 版の空の雲（takram の three-geospatial の雲を WGSL に移したもの） |
 | `flyover/earth/sunlight.js` | `?light=` の太陽の光と空の光を大気の表から求める（両方のビューアで使う） |
 | `flyover/web.py` | 書き出し（ブラウザ用と OBJ と glb） |
@@ -285,3 +287,16 @@ python scripts/compare_go.py ../flyover-reverse-engineering/dump-json.exe cache/
 python scripts/check_c3m_js.py            # cache/c3m/ の 40 枚に 1 枚（--every で変える）
 python scripts/check_c3m_js.py --r3d      # cache/r3d/
 ```
+
+## apple の色合いの確認
+
+WebGPU 版の `?light=` のない昼の apple（Apple マップの色合いそのもの）は、ほかの描き方（google、`?light=`、夜景）を変えても変わらないようにしている。決まった場所（湾岸・レインボーブリッジ・新宿、雲ありとなし）を Chrome（ヘッドレス、WebGPU）で描き、画面を 8 x 6 の区画に分けた平均の色を、記録した値（`tests/data/look_reference.json`）と比べる。違いが 2（0〜255）を超えた区画があれば失敗する（同じ版を描き直しても 1 まで違うことがある）。浮動小数点の画面を apple にも使った版では、違いが 3〜28 になって失敗した。
+
+```bash
+pip install playwright                   # Chrome はインストール済みのものを使う
+python scripts/check_look.py             # 記録と比べる
+python scripts/check_look.py --cases all # google と ?light= の場所も（見た目を変えない整理のとき）
+python scripts/check_look.py --save      # 見た目をわざと変えたときに記録し直す
+```
+
+`earth.py` のサーバーを自分で立て、`cache/` にないタイルは Apple から取る。pytest では `FLYOVER_LOOK_TEST=1` のときだけ動く（`tests/test_look.py`）。

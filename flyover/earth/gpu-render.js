@@ -291,8 +291,8 @@ const ATMO_BASE_WGSL = (() => {
     s = s
       .replace('struct Aer {', (HDR_NIGHT
         ? 'fn toHdr(l: vec3f) -> vec3f {\n  let lo = untone(min(l, vec3f(0.65)));\n  let hi = max(l - 0.65, vec3f(0.0)) * 2.4;\n  return lo + hi;\n}\n'
-        : 'fn atmoApplyHdr(h: vec3f, t: vec3f, s: vec3f) -> vec3f {\n  if (fr.cam0.w < 1.5) { return max(h, vec3f(0.0)); }\n  return max(h * t + s, vec3f(0.0));\n}\n')
-        + (NIGHT ? '' : 'fn atmoApplySrgb(c: vec3f, t: vec3f, s: vec3f) -> vec3f {\n  if (fr.cam0.w < 1.5) { return clamp(c, vec3f(0.0), vec3f(1.0)); }\n  return pow(tone(untone(pow(max(c, vec3f(0.0)), vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));\n}\n')
+        : DAY_ATMO_HDR_WGSL)
+        + (NIGHT ? '' : DAY_ATMO_SRGB_WGSL)
         + 'struct Aer {')
       .replace('  if (fr.cam0.w < 1.5) { return c; }\n  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));',
         `  let h = ${HDR_NIGHT ? 'toHdr(' : 'untone('}pow(max(c, vec3f(0.0)), vec3f(2.2)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));`)
@@ -318,21 +318,14 @@ const ATMO_BASE_WGSL = (() => {
 // 街明かりで照らされたかすみの光: カメラのまわりの夜の明るさ（fr.sunP.y。0 が海や山、1 が大きな街の真ん中。cityGlow）で
 // 0.3〜1.7 倍（街の真ん中ほど地平線とかすみが暖かく明るく、海や山の方は暗い）
 fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.55 * fr.sunP.y) * (0.3 + 1.4 * fr.sunP.y); }
-// 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。
-// 写真の色 c（sRGB）の日なた（lit）の所だけ、青い空の光が残るように暗くする（写真にもとからある濃い日かげには二重に掛けない）
+// 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。写真の色 c（sRGB）の日なた（lit）の所だけ暗くする。
+// google では青い空の光が残る影（gpu-day-look.js の cloudShadeDay）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
   // 色合いが apple の間は前のまま（線形で 3 割ほどまで、色は変えずに暗くする）
   if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
-  let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
-  let photoLit = smoothstep(0.10, 0.34, y) * (1.0 - smoothstep(0.03, 0.11, c.b - c.r) * (1.0 - smoothstep(0.25, 0.45, y)));
-  let s = (1.0 - cs) * clamp(lit, 0.0, 1.0) * photoLit;
-  return c * mix(vec3f(1.0), vec3f(0.54, 0.60, 0.68), s);
+  return cloudShadeDay(c, lit, cs);
 }
-// 線形の値に掛ける倍率（?light= のとき）
-fn cloudShadeLin(lit: f32, cs: f32) -> vec3f {
-  return mix(vec3f(1.0), vec3f(0.24, 0.30, 0.40), (1.0 - cs) * clamp(lit, 0.0, 1.0));
-}
-`;
+` + DAY_CLOUD_SHADE_WGSL;
 const ATMO_WGSL = ATMO_BASE_WGSL + /* wgsl */`
 @group(1) @binding(4) var aerT: texture_3d<f32>;
 @group(1) @binding(5) var aerS: texture_3d<f32>;
@@ -1448,14 +1441,7 @@ fn oitWeight(a: f32, fz: f32) -> f32 {
 const OIT_WGSL = /* wgsl */`
 @group(0) @binding(0) var accumT: texture_2d<f32>;
 @group(0) @binding(1) var revealT: texture_2d<f32>;
-${HDR && !NIGHT ? `fn oitUntone(y0: vec3f) -> vec3f {
-  ${ATMO.aces ? `let y = min(y0, vec3f(0.999));
-  let a = y * 2.43 - 2.51;
-  let b = y * 0.59 - 0.03;
-  let c = y * 0.14;
-  return (-b - sqrt(max(b * b - 4.0 * a * c, vec3f(0.0)))) / (2.0 * a);`
-  : 'return -log(max(1.0 - y0, vec3f(1e-4)));'}
-}` : ''}
+${HDR && !NIGHT ? dayOitUntoneWGSL(ATMO.aces) : ''}
 @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
   let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
   return vec4f(p * 2.0 - 1.0, 0.0, 1.0);
@@ -2317,13 +2303,8 @@ function frameData(vp, pickM) {
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
   // 見るときは頂点が少ない）
   const far = h < 30 ? Math.sqrt(h * 1000 * (2 * 6371000 + h * 1000)) + 200000 : 0;
-  // 低い所から中くらいの高さでは、水平線まで空へなめらかに溶かす。高さ 8〜30 km にかけて、遠くのかすみを 0.4 倍まで弱めて、
-  // 宇宙から見たときに地面全体が白くならないようにする（?aerial= などを付けたときはその値）
-  const hi = clamp((h - 8) / 22, 0, 1);
-  const sHi = hi * hi * (3 - 2 * hi);
-  const aerFar = AERIAL_EXPLICIT ? ATMO.aerial : (1.0 + (0.4 - 1.0) * sHi);
-  const aerNear = AERIAL_EXPLICIT ? ATMO.aerialNear : (0.72 + (1.0 - 0.72) * sHi);
-  const aerKm = AERIAL_EXPLICIT ? ATMO.aerialKm : (18 + (100 - 18) * sHi);
+  // かすみの強さはカメラの高さで変える（gpu-day-look.js の dayAerial）
+  const [aerFar, aerNear, aerKm] = dayAerial(h, ATMO, AERIAL_EXPLICIT);
   f.set([...mul(up, 6360 + h), mode, ...sun, far, ...ATMO.balance, ATMO.exposure * (NIGHTLIKE ? 1 + (0.15 - 1) * DUSK_K : 1), aerFar, aerNear, aerKm, ATMO.grey]);
   f.set(mat4inv(vp), 16);
   f.set(pickM || IDENTITY, 32);

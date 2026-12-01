@@ -109,6 +109,12 @@ Apple のデータなしで確かめられる部分のテストです。
 python -m pytest tests -q
 ```
 
+WebGPU 版のビューアの `?light=` のない昼の apple（Apple マップの色合いそのもの）が、記録した見た目から変わっていないかは、Chrome で描いて確かめます（Playwright がいります。[手順](docs/how-it-works.md#apple-の色合いの確認)）。
+
+```bash
+python scripts/check_look.py
+```
+
 C3M の読み取りは、元の Go 版と**ビット単位で一致**することを、本物のタイル 209 枚で確かめています（[手順](docs/how-it-works.md#go-版との照合)）。
 
 ## 元になったもの

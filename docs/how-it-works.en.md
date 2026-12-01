@@ -246,6 +246,7 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `scripts/export.py` | From fetching to export |
 | `scripts/serve.py` | A server that only serves exported files locally |
 | `scripts/compare_go.py` | Comparison against the Go version |
+| `scripts/check_look.py` | Checks that the WebGPU viewer's apple look still matches the recorded look (recorded in `tests/data/look_reference.json`) |
 | `flyover/client.py` | Requests to Apple (manifest, region selection, authentication, tile fetching) |
 | `flyover/c3m.py`, `edgebreaker.py`, `huffman.py`, `_fast.py` | Reading and decoding C3M (`_fast.py` is a faster version using numba) |
 | `flyover/r3d.py` | Reading the mesh and splats of the new Flyover (style 98, R3D) |
@@ -259,7 +260,8 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `flyover/earth/native-wasm.js`, `native.wasm`, `flyover/_native_wasm.c` | WebAssembly versions of parts of that decoding (built with `clang --target=wasm32`; the command is at the top of `_native_wasm.c`) |
 | `flyover/earth/gpu-bloom.js` | The glow (bloom) of the WebGPU viewer's night view |
 | `flyover/earth/gpu-godrays.js` | Screen-space light shafts for the WebGPU viewer |
-| `flyover/earth/gpu-reflect.js` | Reflections on night water for the WebGPU viewer |
+| `flyover/earth/gpu-reflect.js` | Reflections on water for the WebGPU viewer (at night, and in daylight with google or `?light=`) |
+| `flyover/earth/gpu-day-look.js` | What the WebGPU viewer adds for the google look and `?light=` in daylight (haze on the floating-point screen, cloud shadows, tree blending, haze that changes with height, daytime reflections). Not used for the apple look in daylight without `?light=` |
 | `flyover/earth/gpu-clouds.js` | The WebGPU viewer's clouds (a WGSL port of takram's three-geospatial clouds) |
 | `flyover/earth/sunlight.js` | The sunlight and sky light for `?light=`, from the atmosphere tables (used by both viewers) |
 | `flyover/web.py` | Export (for the browser, OBJ, and glb) |
@@ -286,3 +288,16 @@ The browser readers (`flyover/earth/c3m.js`, `r3d.js`) have also been checked to
 python scripts/check_c3m_js.py            # every 40th file in cache/c3m/ (change with --every)
 python scripts/check_c3m_js.py --r3d      # cache/r3d/
 ```
+
+## Checking the apple look
+
+The WebGPU viewer's apple look in daylight without `?light=` (Apple Maps' own colors) is kept unchanged when the other ways of drawing (google, `?light=`, night) change. Fixed places (the bay, the Rainbow Bridge, Shinjuku, with and without clouds) are rendered in Chrome (headless, with WebGPU), the screen is split into 8 x 6 blocks, and each block's average color is compared with the recorded values (`tests/data/look_reference.json`). The check fails if any block differs by more than 2 (out of 255) (rendering the same version again can differ by up to 1). A version that also used the floating-point screen for apple differed by 3–28 and failed.
+
+```bash
+pip install playwright                   # uses the installed Chrome
+python scripts/check_look.py             # compare with the record
+python scripts/check_look.py --cases all # also the google and ?light= places (for changes that should not change the look)
+python scripts/check_look.py --save      # record again after changing the look on purpose
+```
+
+It starts its own `earth.py` server and fetches tiles missing from `cache/` from Apple. In pytest it runs only with `FLYOVER_LOOK_TEST=1` (`tests/test_look.py`).
