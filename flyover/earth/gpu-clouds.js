@@ -470,7 +470,7 @@ fn clGroundLight(p: vec3f) -> mat2x3f {
 }
 // 霧（takram の approximateHaze）: 高さとともに指数で薄くなる霧を、視線に沿って式で積む。雲の量が 0.2〜0.4 で濃くなる。
 // rgb: 霧の光、a: 霧で隠れる割合。影に入った長さ sl の分は、太陽の光を散らさない
-const CL_HAZE_DENSITY = 0.012;  // [1/km]（Bruneton の混合層もやと重なるので控えめに）
+const CL_HAZE_DENSITY = 0.012;  // [1/km]（takram は 3e-5 /m。大気のかすみと重なって平野がにごったので、その 0.4 倍）
 const CL_HAZE_EXP = 1.0;        // [1/km]
 fn clHaze(cam: vec3f, v: vec3f, maxD: f32, cosT: f32, sl: f32) -> vec4f {
   let modulation = remapC(CL_COVERAGE, 0.2, 0.4);

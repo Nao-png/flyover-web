@@ -151,7 +151,7 @@ const TRAFFIC = params.get('traffic') !== '0';
 // 画面を浮動小数点の形式（rgba16float）に描いて 1 を超える明るさを残す。?hdr=0 で前の 8 ビットの形式と比べる
 const HDR = params.get('hdr') !== '0';
 const HDR_NIGHT = NIGHTLIKE && HDR;
-// 光のにじみ（gpu-bloom.js）。夜は既定で強く、昼は 1 を超える強いハイライト・グリントに控えめに使う。?bloom=0 で使わない
+// 光のにじみ（gpu-bloom.js）。夜は既定で強く、昼は 1 を超える強い照り返しにだけ控えめに使う。?bloom=0 で使わない
 const BLOOM_EXPLICIT = params.get('bloom') !== null;
 const BLOOM = BLOOM_EXPLICIT ? params.get('bloom') !== '0' : (NIGHTLIKE || HDR);
 const BLOOM_STRENGTH = BLOOM_EXPLICIT
@@ -316,7 +316,7 @@ const ATMO_BASE_WGSL = (() => {
 // 0.3〜1.7 倍（街の真ん中ほど地平線とかすみが暖かく明るく、海や山の方は暗い）
 fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.55 * fr.sunP.y) * (0.3 + 1.4 * fr.sunP.y); }
 // 雲の影をかける。cs は雲の影（cloudShadow。1 が日なた）。
-// 写真の色 c（sRGB）の日なた（lit）の所だけ、青い天空光が残るように暗くする（写真にもとからある濃い日陰には二重に掛けない）
+// 写真の色 c（sRGB）の日なた（lit）の所だけ、青い空の光が残るように暗くする（写真にもとからある濃い日かげには二重に掛けない）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
   let y = dot(c, vec3f(0.2126, 0.7152, 0.0722));
   let photoLit = smoothstep(0.10, 0.34, y) * (1.0 - smoothstep(0.03, 0.11, c.b - c.r) * (1.0 - smoothstep(0.25, 0.45, y)));
@@ -520,10 +520,11 @@ function makeWaveData() {
 // Cox と Munk の値（0.003 + 0.00512 x 風速。3 m/s で 0.018）からさざ波の粗さ（WATER_ROUGH²）を引いた分にする（?waves= で倍率、
 // 0 で平ら）。画面で帯の中心の波長が 3.8〜1.5 画素になる段は消し、消した分の傾きの分散を Beckmann の粗さに足す（遠くで
 // ちらつかず、遠くほど照り返しが広がって光の道になる）。波は地球の 20 km ごとの区切りの点（fr.ngrid）からの位置で決める。
-// 色合いが google のときは波が動く（fr.ngrid.w が時刻。描き続けるので重い）。?waveAnim=1 で apple でも動かし、?waveAnim=0 で
+// ?light= の光で色合いが google のときは波が動く（fr.ngrid.w が時刻。描き続けるので重い）。?light= のない昼は止めておく（水面が画面に
+// なくても描き直し続け、その間は MSAA を使わないので、止まった画面の建物の縁がぎざぎざになった）。?waveAnim=1 で昼や apple でも動かし、?waveAnim=0 で
 // 止める。前の値のノイズを重ねたものは、波の形がなく、もやもやした凹凸に見えた
 const WAVE_WIND = num('wind', 3), WAVE_ANIM_PARAM = params.get('waveAnim');
-const waveAnim = () => WATER && (WAVE_ANIM_PARAM === '1' || (WAVE_ANIM_PARAM !== '0' && look === 'google'));
+const waveAnim = () => WATER && (WAVE_ANIM_PARAM === '1' || (WAVE_ANIM_PARAM !== '0' && look === 'google' && !!light));
 const WAVE_LAYERS = (() => {
   const amp = num('waves', 1), rough = num('waterRough', 0.06);
   if (amp <= 0) return [];                // ?waves=0: 波なし
@@ -2311,7 +2312,8 @@ function frameData(vp, pickM) {
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
   // 見るときは頂点が少ない）
   const far = h < 30 ? Math.sqrt(h * 1000 * (2 * 6371000 + h * 1000)) + 200000 : 0;
-  // 低〜中高度では水平線までしっかり大気に溶かし、宇宙（高度 20 km 以上）から見るときだけ地面全体が白くならないよう 0.4 倍に抑える
+  // 低い所から中くらいの高さでは、水平線まで空へなめらかに溶かす。高さ 8〜30 km にかけて、遠くのかすみを 0.4 倍まで弱めて、
+  // 宇宙から見たときに地面全体が白くならないようにする（?aerial= などを付けたときはその値）
   const hi = clamp((h - 8) / 22, 0, 1);
   const sHi = hi * hi * (3 - 2 * hi);
   const aerFar = AERIAL_EXPLICIT ? ATMO.aerial : (1.0 + (0.4 - 1.0) * sHi);
@@ -3270,7 +3272,7 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 let animTex = null;
 const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE, HDR, ATMO.aces) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, HDR ? SCENE_FMT : format, HDR) : null;
-// HDR 描画から画面の sRGB にトーンマップして戻すパイプライン（?bloom=0 や ?look=apple の昼用）
+// 浮動小数点の画面に明るさの曲線をかけて画面の色に戻すパイプライン（にじみを使わないとき。?bloom=0 や apple の昼）
 const hdrTonePipe = HDR ? (() => {
   const m = device.createShaderModule({ code: /* wgsl */`
 @group(0) @binding(0) var samp: sampler;
