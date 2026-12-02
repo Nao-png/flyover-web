@@ -5,6 +5,7 @@
     python scripts/check_look.py              # 記録と比べる（違えば終了コード 1）
     python scripts/check_look.py --save       # 今の見た目を記録し直す（見た目をわざと変えたとき）
     python scripts/check_look.py --cases all  # google と ?light= の場所も（記録があれば）比べる
+    python scripts/check_look.py --page gpu-apple.html  # apple 専用のページも、同じ記録と同じに描けるか
 
 earth.py のサーバーをここで立て（--r3d、保存先は cache/）、Playwright で Chrome（ヘッドレス、WebGPU あり）を動かす。
 Apple から取ったタイルを使うので、cache/ にない所はその場で取りに行く。Playwright は requirements.txt に入れていない
@@ -90,7 +91,7 @@ def start_server(root, cache):
     raise RuntimeError("earth.py が立ち上がらない")
 
 
-async def measure(port, cases):
+async def measure(port, cases, page_name="gpu.html"):
     from playwright.async_api import async_playwright
     out = {}
     async with async_playwright() as p:
@@ -101,7 +102,7 @@ async def measure(port, cases):
                 ctx = await browser.new_context(viewport={"width": 800, "height": 600})
                 await ctx.add_init_script(f"localStorage.setItem('clouds', '{1 if clouds else 0}');")
                 page = await ctx.new_page()
-                await page.goto(f"http://localhost:{port}/gpu.html?{query}#{view}")
+                await page.goto(f"http://localhost:{port}/{page_name}?{query}#{view}")
                 r = await page.evaluate(MEASURE_JS)
                 await ctx.close()
                 if r["calm"] < 10:
@@ -126,11 +127,14 @@ def compare(ref, got):
     return bad
 
 
-def run(save=False, which="apple", root=ROOT, cache=None):
-    cases = [c for c in CASES if which == "all" or c[4] == "apple"]
+def run(save=False, which="apple", root=ROOT, cache=None, page="gpu.html"):
+    # apple 専用のページ（gpu-apple.html）は apple の場所だけ。記録は gpu.html で取ったものと比べる
+    cases = [c for c in CASES if (which == "all" and page == "gpu.html") or c[4] == "apple"]
+    if save and page != "gpu.html":
+        raise SystemExit("記録は gpu.html で取る")
     proc, port = start_server(root, cache or os.path.join(ROOT, "cache"))
     try:
-        got = asyncio.run(measure(port, cases))
+        got = asyncio.run(measure(port, cases, page))
     finally:
         proc.kill()
     ref = json.load(open(REF, encoding="utf-8")) if os.path.exists(REF) else {}
@@ -150,8 +154,9 @@ def main():
     ap.add_argument("--save", action="store_true", help="今の見た目を記録し直す")
     ap.add_argument("--cases", choices=["apple", "all"], default="apple", help="比べる場所（既定は apple だけ）")
     ap.add_argument("--root", default=ROOT, help="描くビューアのフォルダ（別の版と比べるとき）")
+    ap.add_argument("--page", default="gpu.html", help="描くページ（gpu.html か、apple 専用の gpu-apple.html）")
     a = ap.parse_args()
-    bad = run(a.save, a.cases, a.root)
+    bad = run(a.save, a.cases, a.root, page=a.page)
     if bad:
         print("記録と違う: " + ", ".join(bad))
         sys.exit(1)

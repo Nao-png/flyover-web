@@ -1,9 +1,10 @@
 // WebGPU 版のビューア（gpu.html）の見た目の設定: URL の値（?light=・?atmo=・?hdr=・?bloom= など）と色合い（look）から、
 // 光、夜景、水面、建物の影、浮動小数点の画面、光のにじみ、光芒、もやの値を決める。gpuLookSettings の o: params（URL の
-// 値）、cfg（サーバーの設定。/api/config）、num（URL の数を読む関数）、look（開いたときの色合い。apple か google）
+// 値）、cfg（サーバーの設定。/api/config）、num（URL の数を読む関数）、look（開いたときの色合い。apple か google）、
+// appleOnly（apple 専用のページ。?light= と ?bloom= を使わない）
 'use strict';
 function gpuLookSettings(o) {
-  const { params, cfg, num, look } = o;
+  const { params, cfg, num, look, appleOnly } = o;
   const { clamp } = GM;
   // ?atmo=0 で大気を使わない
   const ATMOSPHERE = params.get('atmo') !== '0';
@@ -33,7 +34,7 @@ function gpuLookSettings(o) {
   // ?sun=方位,高さ（[°]）で、好きな太陽の光にする（光の色と強さは大気から。大気のない間は朝の値）
   const sunParam = (params.get('sun') || '').split(',').map(Number);
   if (sunParam.length === 2 && sunParam.every(Number.isFinite)) LIGHTS.sun = { ...LIGHTS.morning, sun: sunParam };
-  const light = cfg.r3d ? LIGHTS[LIGHTS.sun ? 'sun' : params.get('light')] : undefined;
+  const light = cfg.r3d && !appleOnly ? LIGHTS[LIGHTS.sun ? 'sun' : params.get('light')] : undefined;
   // 夜の描き方を使う光（夜景と夕暮れ）
   const NIGHTLIKE = light === LIGHTS.night || light === LIGHTS.dusk;
   // 夕暮れの太陽の高さ [°] と、明かりのつき具合（+2° で 0、-6° で 1。夜景はいつも 1）
@@ -74,7 +75,7 @@ function gpuLookSettings(o) {
   const HDR = params.get('hdr') !== '0' && !PLAIN_APPLE;
   const HDR_NIGHT = NIGHTLIKE && HDR;
   // 光のにじみ（gpu-bloom.js）。夜は既定で強く、昼は 1 を超える強い照り返しにだけ控えめに使う。?bloom=0 で使わない
-  const BLOOM_EXPLICIT = params.get('bloom') !== null;
+  const BLOOM_EXPLICIT = params.get('bloom') !== null && !appleOnly;
   const BLOOM = BLOOM_EXPLICIT ? params.get('bloom') !== '0' : (NIGHTLIKE || HDR);
   const BLOOM_STRENGTH = BLOOM_EXPLICIT
     ? (num('bloom', 0) > 0 && params.get('bloom') !== '1' ? num('bloom', 1) : 1)
@@ -84,7 +85,7 @@ function gpuLookSettings(o) {
   // 太陽が隠れていないときは光芒が太陽のまわりの光のかたまりになり、大気の太陽のまわりの明るさと重なるので控えめに）
   const GODRAYS = NIGHTLIKE ? 0 : Math.max(num('godrays', 0.35), 0);
   // 空の太陽: ?light= に太陽があればそれ、夜は沈んだ太陽、ほかは昼の太陽（方位と高さ [°]）
-  const atmoSun = light && light.sun ? light.sun : light === LIGHTS.dusk ? [255, DUSK_EL] : params.get('light') === 'night' ? [0, -20] : [150, 45];
+  const atmoSun = light && light.sun ? light.sun : light === LIGHTS.dusk ? [255, DUSK_EL] : params.get('light') === 'night' && !appleOnly ? [0, -20] : [150, 45];
   // 混合層のもやの上端 [km]（atmosphere.js の mixTop）。太陽の高さで、5° 以下の 0.4 km から 35° 以上の 1.5 km まで（朝夕は対流が
   // 弱く低い）。夜 0.3 km、曇り 1 km。?hazeTop=0.8 などで決める、?hazeTop=0 で元の指数の形
   const MIX_TOP = (() => {

@@ -8,7 +8,7 @@ const { RAD, add, sub, mul, dot, cross, len, norm, clamp, lerp3, ecef, geodetic,
 const { cam, cfg, canvas } = GE;
 const $ = id => document.getElementById(id);
 // 下の帯とスクリーンショットの出典。夜景では道路の街灯に OpenStreetMap のデータを使う（ODbL。表記が要る）
-const CREDITS = '画像・3D © Apple' + (cfg.r3d && ['night', 'dusk'].includes(new URLSearchParams(location.search).get('light') || '')
+const CREDITS = '画像・3D © Apple' + (cfg.r3d && !GE.appleOnly && ['night', 'dusk'].includes(new URLSearchParams(location.search).get('light') || '')
   ? '、道路 © OpenStreetMap contributors、夜の明るさ NASA Black Marble' : '');
 
 // ---------------------------------------------------------------- 視点の計算
@@ -304,7 +304,7 @@ addEventListener('keydown', e => {
     case 'u': resetView({ top: true }); break;
     case 'r': resetView({ north: true, top: true }); break;
     case 'o': set2D(!GE.mode2D); break;
-    case 'g': if (GE.atmosphere) setLook(GE.look() === 'apple' ? 'google' : 'apple'); break;
+    case 'g': if (GE.atmosphere && !GE.appleOnly) setLook(GE.look() === 'apple' ? 'google' : 'apple'); break;
     case 'c': if (GE.cloudsAvailable) setClouds(!GE.clouds()); break;
     case 'p': screenshot(e.shiftKey ? '4k' : 'screen'); break;
     case ' ': e.preventDefault(); stopAll(); held.clear(); break;
@@ -393,8 +393,9 @@ function setLook(name) {
   lookBtn.title = `色合い: ${name === 'apple' ? 'Apple マップ（大気なし）' : '大気あり'}（G で切り替え）`;
 }
 lookBtn.onclick = () => setLook(GE.look() === 'apple' ? 'google' : 'apple');
-lookBtn.hidden = !GE.atmosphere;
-setLook(GE.look());
+// apple 専用のページ（gpu-apple.html）では切り替えない（ボタンを出さず、選んだ色合いをブラウザーに書き込まない）
+lookBtn.hidden = !GE.atmosphere || GE.appleOnly;
+if (!GE.appleOnly) setLook(GE.look());
 // 雲（出す・消す）。?clouds=0 では雲の仕組みがないので、ボタンも出さない。始めはボタンの見た目だけ合わせる
 // （ブラウザーに書き込まない）
 const cloudBtn = $('cloud-btn');

@@ -254,6 +254,7 @@ python scripts/serve.py out                                          # http://lo
 | `flyover/osm.py` | 夜景の街灯用の道路（OpenStreetMap のベクタータイルを読み、タイルの範囲の道路の画像にする） |
 | `flyover/earth/index.html`、`earth.js` | CesiumJS 版のビューア |
 | `flyover/earth/gpu.html`、`gpu-*.js` | WebGPU 版のビューア |
+| `flyover/earth/gpu-apple.html` | WebGPU 版の apple 専用のページ（`?light=` のない昼の apple だけ。`<html data-look="apple">` で、gpu-render.js が色合いの切り替え・`?light=`・夜景・季節の色を使わない。gpu-night.js・gpu-light.js・gpu-day-look.js・gpu-look-passes.js などは読み込まない） |
 | `flyover/earth/hevc.js` | HEVC の展開（両方のビューアで使うワーカー） |
 | `flyover/earth/c3m.js`、`r3d.js` | C3M・R3D の読み取りのブラウザ版（WebGPU 版の `?raw=1` で使うワーカー） |
 | `flyover/earth/native-wasm.js`、`native.wasm`、`flyover/_native_wasm.c` | その展開の一部の WebAssembly 版（`clang --target=wasm32` で作る。作り方は `_native_wasm.c` の先頭） |
@@ -302,6 +303,7 @@ pip install playwright                   # Chrome はインストール済みの
 python scripts/check_look.py             # 記録と比べる
 python scripts/check_look.py --cases all # google と ?light= の場所も（見た目を変えない整理のとき）
 python scripts/check_look.py --save      # 見た目をわざと変えたときに記録し直す
+python scripts/check_look.py --page gpu-apple.html  # apple 専用のページが、gpu.html の記録と同じに描けるか
 ```
 
 `earth.py` のサーバーを自分で立て、`cache/` にないタイルは Apple から取る。pytest では `FLYOVER_LOOK_TEST=1` のときだけ動く（`tests/test_look.py`）。

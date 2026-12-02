@@ -41,6 +41,7 @@ Then open one of these in the browser:
 | URL | Viewer |
 |---|---|
 | http://localhost:8000/gpu.html | **WebGPU version** (recommended). Lighter, and decodes the new Flyover's HEVC photos with the GPU's video hardware |
+| http://localhost:8000/gpu-apple.html | The WebGPU version's apple-only page. Apple Maps' colors only; it does not load the files for the atmosphere look, `?light=` (morning, evening, night view and so on) or `?season=` |
 | http://localhost:8000/ | CesiumJS version (WebGL), for browsers without WebGPU |
 
 - With `--r3d`, the new Flyover is used wherever it exists, and the old one only where it does not. Without it, only the old Flyover is shown
@@ -113,6 +114,7 @@ Whether the WebGPU viewer's apple look in daylight without `?light=` (Apple Maps
 
 ```bash
 python scripts/check_look.py
+python scripts/check_look.py --page gpu-apple.html   # the apple-only page should look the same
 ```
 
 C3M reading has been checked to **match the original Go version bit for bit** on 209 real tiles ([steps](docs/how-it-works.en.md#comparison-with-the-go-version)).

@@ -79,8 +79,11 @@ let selStale = true;     // 選んだあとにタイルが届いた（選び直�
 // ---------------------------------------------------------------- 見た目の設定
 
 // 色合い: apple（初めて開いたとき）は空だけで写真にかすみをかけない、google は空とかすみ（大気あり。今のビューアと同じ値）。
-// 選んだものは今のビューアと同じくこのブラウザーに覚える（localStorage の look）。?look= でも選べる
-let look = (() => {
+// 選んだものは今のビューアと同じくこのブラウザーに覚える（localStorage の look）。?look= でも選べる。
+// apple 専用のページ（gpu-apple.html。<html data-look="apple">）では、?light= のない昼の apple だけを描く（色合いの切り替え、
+// ?light=、夜景、季節の色を使わず、そのためのファイルも読み込まない）
+const APPLE_ONLY = document.documentElement.dataset.look === 'apple';
+let look = APPLE_ONLY ? 'apple' : (() => {
   let saved = null;
   try { saved = localStorage.getItem('look'); } catch (e) { /* */ }
   const name = params.get('look') || saved;
@@ -92,9 +95,9 @@ const {
   ATMOSPHERE, AERIAL_EXPLICIT, ATMO, HAZE_LOBES, light, NIGHTLIKE, DUSK_K, lightNow, NIGHT, WATER, SHADOWS,
   SHADOW_N, WINDOWS_ON, NIGHT_T, TRAFFIC, HDR, HDR_NIGHT, BLOOM_EXPLICIT, BLOOM, BLOOM_STRENGTH, BLOOM_THRESHOLD,
   GODRAYS, atmoSun, MIX_TOP
-} = gpuLookSettings({ params, cfg, num, look });
+} = gpuLookSettings({ params, cfg, num, look, appleOnly: APPLE_ONLY });
 const SEASONS = { sakura: 0, momiji: 1, check: 2 };
-const season = cfg.r3d ? SEASONS[params.get('season')] : undefined;
+const season = cfg.r3d && !APPLE_ONLY ? SEASONS[params.get('season')] : undefined;
 // 季節の色の印が付くまでの時間（調べる用。GE.stats の season）: タイルの数、合計と最長 [ms]
 const seasonStat = { tiles: 0, ms: 0, max: 0 };
 // 印は別のスレッド（gpu-season-worker.js）で付ける（1 タイルで 75 ms ほどかかり、メインスレッドでは画面が止まった）。
@@ -137,9 +140,15 @@ const NIGHT_HAZE_RGB = [0.022, 0.024, 0.04];
 // 夜の明かり全体の強さ（GTA6 のプレイ映像の夜景は、いちばん明るい所でも画面の 0.6〜0.65 ほどで白く飛ばない。前は 2 で、
 // 明かりが白く張り付いていた）
 const NIGHT_GAIN = num('nightGain', 0.85).toFixed(3);
-// 夜景のシェーダーの部品（gpu-night.js）: 夜空、塔の上のほう、暗い所の紺色、塔のライトアップ、明かり
+// 夜景のシェーダーの部品（gpu-night.js）: 夜空、塔の上のほう、暗い所の紺色、塔のライトアップ、明かり。読み込んでいない
+// とき（apple 専用のページ）は、何もしない関数だけ
 const { sky: NIGHT_SKY_WGSL, tower: TOWER_WGSL, grade: NIGHT_GRADE_WGSL, landmark: LANDMARK_WGSL, add: NIGHT_WGSL } =
-  gpuNightWGSL({ night: NIGHT, hdrNight: HDR_NIGHT, duskK: DUSK_K, gain: NIGHT_GAIN, windowsOn: WINDOWS_ON, hours: NIGHT_T });
+  typeof gpuNightWGSL === 'function'
+    ? gpuNightWGSL({ night: NIGHT, hdrNight: HDR_NIGHT, duskK: DUSK_K, gain: NIGHT_GAIN, windowsOn: WINDOWS_ON, hours: NIGHT_T })
+    : { sky: '', tower: 'fn towerGlow(rel: vec3f) -> vec3f { return vec3f(0.0); }', grade: '', landmark: '',
+        add: 'fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, road: vec4f, area: vec4f, local: vec3f, hasRoad: bool) -> vec3f { return c; }' };
+// 昼の google と ?light= のために足した描き方（gpu-day-look.js）を読み込んでいるか（apple 専用のページでは読み込まない）
+const DAY_LOOK = typeof dayAerial === 'function';
 // 空の雲（gpu-clouds.js。takram の three-geospatial の雲を移したもの）。?clouds=0.4 などで雲の量（0〜1、既定 0.3）、
 // ?clouds=0 で雲の仕組みごとなし
 const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
@@ -189,10 +198,10 @@ fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.5
 // google では青い空の光が残る影（gpu-day-look.js の cloudShadeDay）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
   // 色合いが apple の間は前のまま（線形で 3 割ほどまで、色は変えずに暗くする）
-  if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
-  return cloudShadeDay(c, lit, cs);
+${DAY_LOOK ? `  if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
+  return cloudShadeDay(c, lit, cs);` : '  return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0));'}
 }
-` + DAY_CLOUD_SHADE_WGSL;
+` + (DAY_LOOK ? DAY_CLOUD_SHADE_WGSL : '');
 const ATMO_WGSL = ATMO_BASE_WGSL + /* wgsl */`
 @group(1) @binding(4) var aerT: texture_3d<f32>;
 @group(1) @binding(5) var aerS: texture_3d<f32>;
@@ -287,8 +296,8 @@ const WAVE_WIND = num('wind', 3), WAVE_ANIM_PARAM = params.get('waveAnim');
 const waveAnim = () => WATER && (WAVE_ANIM_PARAM === '1' || (WAVE_ANIM_PARAM !== '0' && look === 'google' && !!light));
 // 水面のシェーダーの部品（gpu-water.js の waterWaves、waterLin）
 const WATER_WGSL = gpuWaterWGSL({ light, hdr: HDR, wind: WAVE_WIND, num });
-// ?light= の光の描き直し（gpu-light.js）
-const LIGHT_WGSL = gpuLightWGSL({ light, night: NIGHT });
+// ?light= の光の描き直し（gpu-light.js）。?light= のないときは写真の色のまま
+const LIGHT_WGSL = light ? gpuLightWGSL({ light, night: NIGHT }) : 'fn lightRgb(c: vec3f, lit: f32, n: vec3f) -> vec3f { return c; }';
 // 季節の色（今のビューアの seasonTint を WGSL に）。色は線形の値で受け取って返す。pw は地球の座標での位置
 const SEASON_WGSL = season === undefined ? 'fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f { return lin; }' : /* wgsl */`
 fn fmodf(x: vec3f, y: f32) -> vec3f { return x - y * floor(x / y); }
@@ -1435,8 +1444,8 @@ function frameData(vp, pickM) {
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
   // 見るときは頂点が少ない）
   const far = h < 30 ? Math.sqrt(h * 1000 * (2 * 6371000 + h * 1000)) + 200000 : 0;
-  // かすみの強さはカメラの高さで変える（gpu-day-look.js の dayAerial）
-  const [aerFar, aerNear, aerKm] = dayAerial(h, ATMO, AERIAL_EXPLICIT);
+  // かすみの強さはカメラの高さで変える（gpu-day-look.js の dayAerial。かすみをかけない apple 専用のページでは使わない）
+  const [aerFar, aerNear, aerKm] = DAY_LOOK ? dayAerial(h, ATMO, AERIAL_EXPLICIT) : [ATMO.aerial, ATMO.aerialNear, ATMO.aerialKm];
   f.set([...mul(up, 6360 + h), mode, ...sun, far, ...ATMO.balance, ATMO.exposure * (NIGHTLIKE ? 1 + (0.15 - 1) * DUSK_K : 1), aerFar, aerNear, aerKm, ATMO.grey]);
   f.set(mat4inv(vp), 16);
   f.set(pickM || IDENTITY, 32);
@@ -2842,7 +2851,8 @@ Object.assign(GE, {
   redraw: () => { dirty = true; }, rendered: () => rendered,
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
-  look: () => look, setLook: name => {
+  look: () => look, appleOnly: APPLE_ONLY, setLook: name => {
+    if (APPLE_ONLY) return;
     look = name; try { localStorage.setItem('look', name); } catch (e) { /* */ }
     // apple と google で画面の形式（HDR）が変わるときは、読み込み直して描き方を作り直す（?look= があれば書き換える）
     if (params.get('hdr') !== '0' && !light && ATMOSPHERE && (name === 'google') !== HDR) {
