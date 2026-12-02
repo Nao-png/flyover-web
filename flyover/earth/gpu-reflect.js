@@ -4,8 +4,9 @@
 // 進みながら、奥行きの画像でその点より手前に面がある所（当たった所）を探し、その画素の色を Fresnel の割合で足す。
 // 対岸のビルの窓、橋の明かり、塔のライトアップなど、画面に描かれているものがそのまま映る。波で映る向きが画素ごとに
 // 揺れるので、明かりは縦に伸びてちぎれた光の帯になる。画面の外や、見つからない所は映さない（夜空はほぼ黒）
+// day が true なら昼の映り込み（色合い google と ?light=）。夜と違う所は gpu-day-look.js の DAY_REFLECT
 'use strict';
-function makeReflect(device, format, wavesWGSL, hdr = false) {
+function makeReflect(device, format, wavesWGSL, hdr = false, day = false) {
   const STEPS = 40;
   const code = /* wgsl */`
 // vp・ivp: カメラを原点にした位置と画面の行列とその逆。nup: カメラの真上の向きと w に波の時刻 [秒]。
@@ -55,12 +56,12 @@ fn hash2(q: vec2f) -> f32 {
   // （視線の向きに長い）と時刻で決める
   let fwd = normalize(v - up * dot(v, up) + east * 1e-4);
   let side = cross(fwd, up);
-  let cellQ = vec2f(dot(pw, side) / max(fp * 1.5, 0.3), dot(pw, fwd) / max(fp * 0.5, 0.1));
+  ${day ? DAY_REFLECT.jitter : `let cellQ = vec2f(dot(pw, side) / max(fp * 1.5, 0.3), dot(pw, fwd) / max(fp * 0.5, 0.1));
   let h1 = hash2(floor(cellQ) + floor(p.nup.w * 4.0) * vec2f(17.0, 31.0));
   let h2 = hash2(floor(cellQ) + vec2f(5.3, 9.1) + floor(p.nup.w * 4.0) * vec2f(13.0, 7.0));
   // 映った向きは傾きの 2 倍ずれる。ビル 1 棟は水面から数度しか見込まないので、傾きは 0.01〜0.025 ほどに抑える（大きいと
   // 映り込みが散って砂のようになった）
-  let sig = min(sqrt(wv.z + 0.0004), 0.025);
+  let sig = min(sqrt(wv.z + 0.0004), 0.025);`}
   let jit = fwd * (h1 * 2.0 - 1.0) * sig + side * (h2 * 2.0 - 1.0) * sig * 0.25;
   let nw = normalize(up - (east * wv.x + north * wv.y) - jit);
   let r = reflect(v, nw);
@@ -70,8 +71,10 @@ fn hash2(q: vec2f) -> f32 {
   // 映った向きへ、1.2 倍ずつ伸ばしながら進む（近くは細かく、遠くは粗く）。奥行きは逆向き（手前 1、無限遠 0）で、
   // 距離 = 近い面の距離 / 奥行き
   let near = p.misc.x;
-  var t = max(dist * 0.02, 1.0);
+  var t = max(dist * 0.02, 1.0)${day ? DAY_REFLECT.start : ''};
+  var prevT = 0.0;
   var hit = vec3f(0.0);
+  var hitEdge = 0.0;
   var found = 0.0;
   // 当たった所が明かり（明るい画素。にじみを掛ける前の窓は 0.4〜0.5 ほど、明かりのない壁は 0.2 より暗い）なら 1。画面は
   // 8 ビットで 1 で頭打ちなので、本当はずっと明るい窓や街灯も 1 までしか残っていない。そのまま Fresnel（真上から見て 0.02 ほど）を掛けると映った明かりがほとんど見えないので、明かりに当たった
@@ -97,36 +100,41 @@ fn hash2(q: vec2f) -> f32 {
       let sceneDist = near / sd;
       // 面がこの点より手前にあり、その差が進んだ幅より小さければ当たり（ものの裏へ回り込んだ所は除く）
       if (sceneDist < rayDist && rayDist - sceneDist < max(t * 0.25, 4.0)) {
-        let s4 = textureLoad(src, clamp(sp, vec2i(0), size - 1), 0);
+        var hitUv = n2;
+        var hitSp = sp;
+        ${day ? DAY_REFLECT.refine : ''}
+        let s4 = textureLoad(src, clamp(hitSp, vec2i(0), size - 1), 0);
         if (s4.a > 0.99) {
           // 画面の縁に近いほど弱める（急に切れないよう）
-          let edge = smoothstep(0.0, 0.12, 1.0 - max(abs(n2.x), abs(n2.y)));
-          ${hdr ? `hit = max(s4.rgb, vec3f(0.0)) * edge;
+          let edge = smoothstep(0.0, ${day ? DAY_REFLECT.edge : '0.12'}, 1.0 - max(abs(hitUv.x), abs(hitUv.y)));
+          hitEdge = edge;
+          ${day ? DAY_REFLECT.hit(hdr) : (hdr ? `hit = max(s4.rgb, vec3f(0.0)) * edge;
           found = 1.0;
           lit = smoothstep(0.6, 1.8, max(s4.r, max(s4.g, s4.b)));` : `hit = pow(s4.rgb, vec3f(2.2)) * edge;
           found = 1.0;
-          lit = smoothstep(0.3, 0.5, max(s4.r, max(s4.g, s4.b)));`}
+          lit = smoothstep(0.3, 0.5, max(s4.r, max(s4.g, s4.b)));`)}
         }
         break;
       }
     }
+    prevT = t;
     t *= 1.2;
   }
   let base = ${hdr ? 'max(c4.rgb, vec3f(0.0))' : 'pow(c4.rgb, vec3f(2.2))'};
-  // 空も通らずに横から画面の外へ出たら（画面の左右の端の近く）、同じ列のいちばん上が空ならその色（前は映るものがなく、
+  ${day ? '' : `// 空も通らずに横から画面の外へ出たら（画面の左右の端の近く）、同じ列のいちばん上が空ならその色（前は映るものがなく、
   // 端に暗い縦の帯ができた）
   if (found < 0.5 && skyW < 0.5) {
     let top = vec2i(px.x, 0);
     if (depthAt(top) <= 0.0) { sky = textureLoad(src, top, 0).rgb; skyW = 1.0; }
-  }
-  ${hdr ? `let refl = select(max(sky, vec3f(0.0)) * skyW, hit, found > 0.5);
+  }`}
+  ${day ? DAY_REFLECT.composite(hdr) : (hdr ? `let refl = select(max(sky, vec3f(0.0)) * skyW, hit, found > 0.5);
   let Feff = max(F, 0.03);
   let Fl = mix(Feff, max(Feff, p.misc.z * 0.35), lit);
   let outc = base + min(refl * Fl, vec3f(8.0)) * water * p.misc.y;
   return vec4f(outc, 1.0);` : `let refl = select(pow(sky, vec3f(2.2)) * skyW, hit, found > 0.5);
   let Fl = mix(F, max(F, p.misc.z), lit);
   let outc = base + refl * Fl * water * p.misc.y;
-  return vec4f(pow(outc, vec3f(1.0 / 2.2)), 1.0);`}
+  return vec4f(pow(outc, vec3f(1.0 / 2.2)), 1.0);`)}
 }`;
   const pipes = {};
   const forMs = ms => {

@@ -66,7 +66,7 @@ fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0)
   let r = length((i.uv - 0.5) * vec2f(1.0, 0.85)) * 1.45;
   o *= 1.0 - 0.3 * pow(clamp(r, 0.0, 1.0), 2.5);` : ''}${hdr ? `
   let oy = dot(o, vec3f(0.2126, 0.7152, 0.0722));
-  o = mix(o, vec3f(oy), smoothstep(2.5, 10.0, oy) * 0.45);
+  o = mix(o, vec3f(oy), ${photo ? 'smoothstep(2.5, 10.0, oy) * 0.45' : 'smoothstep(6.0, 20.0, oy) * 0.35'});
   o = ${aces ? 'clamp((o * (2.51 * o + 0.03)) / (o * (2.43 * o + 0.59) + 0.14), vec3f(0.0), vec3f(1.0))' : '1.0 - exp(-o)'};` : ''}${photo ? `
   // 粒子のノイズ（画素ごとに決まった値。暗い所ほど目立たないよう、明るさの平方根に比べる）
   let n = fract(sin(dot(floor(i.pos.xy), vec2f(12.9898, 78.233))) * 43758.5453) - 0.5;

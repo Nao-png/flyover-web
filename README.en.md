@@ -109,6 +109,12 @@ Tests for the parts that can be checked without Apple's data:
 python -m pytest tests -q
 ```
 
+Whether the WebGPU viewer's apple look in daylight without `?light=` (Apple Maps' own colors) still matches the recorded look is checked by rendering it in Chrome (needs Playwright; [steps](docs/how-it-works.en.md#checking-the-apple-look)).
+
+```bash
+python scripts/check_look.py
+```
+
 C3M reading has been checked to **match the original Go version bit for bit** on 209 real tiles ([steps](docs/how-it-works.en.md#comparison-with-the-go-version)).
 
 ## Credits
