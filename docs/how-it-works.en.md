@@ -261,6 +261,8 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `flyover/earth/gpu-night.js` | Night lights for the WebGPU viewer (windows, street lights, shop fronts, cars, aviation lights), the night sky and the Tokyo Tower lighting |
 | `flyover/earth/gpu-light.js` | Relighting for `?light=` in the WebGPU viewer (removes the shadows from the photos and lights them with the current light) |
 | `flyover/earth/gpu-water.js` | Water for the WebGPU viewer (computing the wave image, sky reflection and sun glint) |
+| `flyover/earth/gpu-settings.js` | The WebGPU viewer's look settings (decides the light, night view, water, shadows, bloom and light shafts from `?light=`, `?atmo=`, `?hdr=`, `?bloom=` and so on) |
+| `flyover/earth/gpu-look-passes.js` | The screen effects the WebGPU viewer adds for the night view and for daylight with google or `?light=` (bloom, night indirect light, reflections on water, 3D fog, sparkle of point lights) in one place |
 | `flyover/earth/gpu-bloom.js` | The glow (bloom) of the WebGPU viewer's night view |
 | `flyover/earth/gpu-godrays.js` | Screen-space light shafts for the WebGPU viewer |
 | `flyover/earth/gpu-reflect.js` | Reflections on water for the WebGPU viewer (at night, and in daylight with google or `?light=`) |
