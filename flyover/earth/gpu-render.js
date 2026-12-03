@@ -79,104 +79,25 @@ let selStale = true;     // 選んだあとにタイルが届いた（選び直�
 // ---------------------------------------------------------------- 見た目の設定
 
 // 色合い: apple（初めて開いたとき）は空だけで写真にかすみをかけない、google は空とかすみ（大気あり。今のビューアと同じ値）。
-// 選んだものは今のビューアと同じくこのブラウザーに覚える（localStorage の look）。?look= でも選べる。?atmo=0 で大気を使わない
-const ATMOSPHERE = params.get('atmo') !== '0';
-let look = (() => {
+// 選んだものは今のビューアと同じくこのブラウザーに覚える（localStorage の look）。?look= でも選べる。
+// apple 専用のページ（gpu-apple.html。<html data-look="apple">）では、?light= のない昼の apple だけを描く（色合いの切り替え、
+// ?light=、夜景、季節の色を使わず、そのためのファイルも読み込まない）
+const APPLE_ONLY = document.documentElement.dataset.look === 'apple';
+let look = APPLE_ONLY ? 'apple' : (() => {
   let saved = null;
   try { saved = localStorage.getItem('look'); } catch (e) { /* */ }
   const name = params.get('look') || saved;
   return name === 'google' ? 'google' : 'apple';
 })();
 const num = (name, d) => (v => Number.isFinite(v) ? v : d)(Number(params.get(name) ?? NaN));
-const bal = (params.get('balance') || '').split(',').map(Number);
-const AERIAL_EXPLICIT = params.get('aerial') !== null || params.get('aerialNear') !== null || params.get('aerialKm') !== null;
-const ATMO = {
-  exposure: Number(params.get('exposure')) || 6, haze: Number(params.get('haze')) || 3,
-  aces: params.get('tone') !== 'exp',
-  balance: bal.length === 3 && bal.every(Number.isFinite) ? bal : [1, 1, 1.04],
-  aerial: num('aerial', 0.4), aerialNear: num('aerialNear', 2.5), aerialKm: Math.max(num('aerialKm', 100), 0.01), grey: num('grey', 0),
-};
-// 空とかすみのちりの散乱の形（gpu-atmo.js の hazePhase）: 前に強く鋭い山（g 0.92）と広い山（0.6）と、少しの後ろ向き（-0.25）の
-// Cornette-Shanks の和。太陽のまわりのもやが明るく光り、横から見たもやは少し明るくなる。元は g 0.8 の 1 つ（?phase=0）
-// （Ray（kuwacom）の霞の調べで知った、散乱の形を重ねる考え方。重みと g はこのビューアで選んだ）
-const HAZE_LOBES = params.get('phase') === '0' ? null : [[0.5, 0.92], [0.4, 0.6], [0.1, -0.25]];
-// ?light=: 撮ったときの日なたと日かげを取り除いて、別の光で描き直す（今のビューアと同じ値と式）
-const LIGHTS = {
-  morning: { sun: [100, 18], sunColor: [1.25, 1.05, 0.8], sky: [0.42, 0.5, 0.66] },
-  evening: { sun: [255, 9], sunColor: [1.5, 0.78, 0.4], sky: [0.34, 0.3, 0.45] },
-  cloudy: { sun: null, sky: [0.92, 0.95, 1.0] },
-  night: { sun: null, sky: [0.007, 0.010, 0.022] },
-  // 夕暮れ（ブルーアワー）: 太陽が沈んだ直後（?dusk= で太陽の高さ [°]、既定 -4）。夜景の描き方で、空と建物を照らす空の光を
-  // 残し、太陽が沈むほど窓・街灯・車の明かりが少しずつつく（DUSK_K）
-  dusk: { sun: null, sky: null, dusk: true },
-  check: { check: true, sun: null, sky: [1, 1, 1] },
-};
-// ?sun=方位,高さ（[°]）で、好きな太陽の光にする（光の色と強さは大気から。大気のない間は朝の値）
-const sunParam = (params.get('sun') || '').split(',').map(Number);
-if (sunParam.length === 2 && sunParam.every(Number.isFinite)) LIGHTS.sun = { ...LIGHTS.morning, sun: sunParam };
-const light = cfg.r3d ? LIGHTS[LIGHTS.sun ? 'sun' : params.get('light')] : undefined;
-// 夜の描き方を使う光（夜景と夕暮れ）
-const NIGHTLIKE = light === LIGHTS.night || light === LIGHTS.dusk;
-// 夕暮れの太陽の高さ [°] と、明かりのつき具合（+2° で 0、-6° で 1。夜景はいつも 1）
-const DUSK_EL = light === LIGHTS.dusk ? clamp(num('dusk', -4), -11, 5) : null;
-const DUSK_K = DUSK_EL === null ? 1 : clamp((2 - DUSK_EL) / 8, 0, 1);
-// 夕暮れの空の光（建物を照らす）: 夕方の空の光から夜の空の光へ、明かりのつき具合で移す
-if (light === LIGHTS.dusk) LIGHTS.dusk.sky = [0.2, 0.22, 0.36].map((v, i) => v + (LIGHTS.night.sky[i] - v) * DUSK_K);
-// 今使っている光（太陽の光と空の光）。太陽のある光は、大気の表ができたら大気から求めた値にする（sunlight.js）
-const lightNow = light ? { sunColor: light.sunColor || [0, 0, 0], sky: light.sky } : null;
-// ?light=night では窓に明かりをともす。サーバーに night=1 で頼むと、日の当たり方の画像の緑にガラスの地図（項目 8。
-// ガラス張りの壁や窓が黒い）が入る（flyover/glb.py）。?windows=0 で明かりなし、?windows=0.5 などで明かりの数の割合（既定 0.7）
-const NIGHT = NIGHTLIKE && params.get('windows') !== '0';
-// ?light= の朝・夕方・曇り・?sun= の水面を、空を映す面として描き直す（waterLin）。水面は OpenStreetMap の水面の画像
-// （/api/areas/、夜景と同じもの）で見分ける。夜は夜景の水面の描き方があるので使わない。?water=0 で使わない
-const WATER = (!light || (!light.check && !NIGHTLIKE)) && params.get('water') !== '0';
-// 太陽のある光（?light=morning・evening・?sun=）では、建物の影を今の太陽で落とす（影の地図。sunShadow）。写真の影は
-// 取り除いてあるので、影の地図がないと建物の影がなくなる。?shadows=0 で使わない
-const SHADOWS = !!(light && light.sun && !light.check) && params.get('shadows') !== '0';
-const SHADOW_N = SHADOWS ? 4096 : 1;
-const WINDOWS_ON =Math.min(Math.max(num('windows', 0.22), 0), 1);
-// 夜景の時刻（?time=21 など。0〜24 時、既定 21 時）。時刻ごとの明かりの量（0〜1）の表を、1 時間ごとの値から線形に補う。
-// office: オフィスの窓（白い LED）、home: 住まいとホテルの窓（暖かい白）、shop: 店先とネオン、traffic: 車、stadium: 競技場
-const HOUR = ((num('time', light === LIGHTS.dusk ? 18 : 21) % 24) + 24) % 24;   // 夕暮れは既定 18 時
-const byHour = vals => { const h0 = Math.floor(HOUR), f = HOUR - h0; return vals[h0] * (1 - f) + vals[(h0 + 1) % 24] * f; };
-const NIGHT_T = {
-  office: byHour([.35, .28, .24, .22, .22, .25, .35, .55, .8, .9, .9, .9, .9, .9, .9, .95, 1, 1, 1, 1, .95, .85, .65, .5]),
-  home: byHour([.5, .35, .25, .2, .2, .3, .5, .6, .5, .4, .4, .4, .4, .4, .4, .45, .5, .7, .9, 1, 1, 1, .9, .7]),
-  shop: byHour([.4, .3, .25, .22, .22, .25, .4, .5, .6, .8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, .85, .6]),
-  traffic: byHour([.45, .3, .25, .22, .25, .4, .7, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, .9, .8, .6]),
-  stadium: byHour([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, .5, 1, 1, 1, 1, .3, 0]),
-};
-// 動く車の光（夜景のとき。?traffic=0 で止める）。動かすために、止まっていても 0.1 秒ごとに描き直す
-const TRAFFIC = params.get('traffic') !== '0';
-// ?light= のない昼の apple（Apple マップの色合いそのもの）。前と同じ描き方のまま変えない（浮動小数点の画面・新しい雲の影・
-// 霧の変更を使わない）
-const PLAIN_APPLE = !light && (look === 'apple' || !ATMOSPHERE);
-// 画面を浮動小数点の形式（rgba16float）に描いて 1 を超える明るさを残す（PLAIN_APPLE のときは使わない）。?hdr=0 で前の 8 ビットの形式と比べる
-const HDR = params.get('hdr') !== '0' && !PLAIN_APPLE;
-const HDR_NIGHT = NIGHTLIKE && HDR;
-// 光のにじみ（gpu-bloom.js）。夜は既定で強く、昼は 1 を超える強い照り返しにだけ控えめに使う。?bloom=0 で使わない
-const BLOOM_EXPLICIT = params.get('bloom') !== null;
-const BLOOM = BLOOM_EXPLICIT ? params.get('bloom') !== '0' : (NIGHTLIKE || HDR);
-const BLOOM_STRENGTH = BLOOM_EXPLICIT
-  ? (num('bloom', 0) > 0 && params.get('bloom') !== '1' ? num('bloom', 1) : 1)
-  : (NIGHTLIKE ? 1.0 : 0.22);
-const BLOOM_THRESHOLD = HDR ? (NIGHTLIKE ? 1.0 : 2.6) : (NIGHTLIKE ? 0.4 : 0.2);   // 浮動小数点の形式では、1 を超える強い明かりだけににじみを掛ける
-// 画面の上の光芒（gpu-godrays.js）。昼と朝夕に使う（夜は使わない）。?godrays=0 で使わない、?godrays=1 などで強さ（既定 0.35。
-// 太陽が隠れていないときは光芒が太陽のまわりの光のかたまりになり、大気の太陽のまわりの明るさと重なるので控えめに）
-const GODRAYS = NIGHTLIKE ? 0 : Math.max(num('godrays', 0.35), 0);
-// 空の太陽: ?light= に太陽があればそれ、夜は沈んだ太陽、ほかは昼の太陽（方位と高さ [°]）
-const atmoSun = light && light.sun ? light.sun : light === LIGHTS.dusk ? [255, DUSK_EL] : params.get('light') === 'night' ? [0, -20] : [150, 45];
-// 混合層のもやの上端 [km]（atmosphere.js の mixTop）。太陽の高さで、5° 以下の 0.4 km から 35° 以上の 1.5 km まで（朝夕は対流が
-// 弱く低い）。夜 0.3 km、曇り 1 km。?hazeTop=0.8 などで決める、?hazeTop=0 で元の指数の形
-const MIX_TOP = (() => {
-  const v = num('hazeTop', NaN);
-  if (Number.isFinite(v)) return v > 0 ? v : null;
-  if (NIGHTLIKE) return 0.3;
-  if (light === LIGHTS.cloudy) return 1.0;
-  return 0.4 + 1.1 * clamp((atmoSun[1] - 5) / 30, 0, 1);
-})();
+// ほかの見た目の設定（?light=・?atmo=・?hdr= など。gpu-settings.js）
+const {
+  ATMOSPHERE, AERIAL_EXPLICIT, ATMO, HAZE_LOBES, light, NIGHTLIKE, DUSK_K, lightNow, NIGHT, WATER, SHADOWS,
+  SHADOW_N, WINDOWS_ON, NIGHT_T, TRAFFIC, HDR, HDR_NIGHT, BLOOM_EXPLICIT, BLOOM, BLOOM_STRENGTH, BLOOM_THRESHOLD,
+  GODRAYS, atmoSun, MIX_TOP
+} = gpuLookSettings({ params, cfg, num, look, appleOnly: APPLE_ONLY });
 const SEASONS = { sakura: 0, momiji: 1, check: 2 };
-const season = cfg.r3d ? SEASONS[params.get('season')] : undefined;
+const season = cfg.r3d && !APPLE_ONLY ? SEASONS[params.get('season')] : undefined;
 // 季節の色の印が付くまでの時間（調べる用。GE.stats の season）: タイルの数、合計と最長 [ms]
 const seasonStat = { tiles: 0, ms: 0, max: 0 };
 // 印は別のスレッド（gpu-season-worker.js）で付ける（1 タイルで 75 ms ほどかかり、メインスレッドでは画面が止まった）。
@@ -219,15 +140,23 @@ const NIGHT_HAZE_RGB = [0.022, 0.024, 0.04];
 // 夜の明かり全体の強さ（GTA6 のプレイ映像の夜景は、いちばん明るい所でも画面の 0.6〜0.65 ほどで白く飛ばない。前は 2 で、
 // 明かりが白く張り付いていた）
 const NIGHT_GAIN = num('nightGain', 0.85).toFixed(3);
-// 夜景のシェーダーの部品（gpu-night.js）: 夜空、塔の上のほう、暗い所の紺色、塔のライトアップ、明かり
+// 夜景のシェーダーの部品（gpu-night.js）: 夜空、塔の上のほう、暗い所の紺色、塔のライトアップ、明かり。読み込んでいない
+// とき（apple 専用のページ）は、何もしない関数だけ
 const { sky: NIGHT_SKY_WGSL, tower: TOWER_WGSL, grade: NIGHT_GRADE_WGSL, landmark: LANDMARK_WGSL, add: NIGHT_WGSL } =
-  gpuNightWGSL({ night: NIGHT, hdrNight: HDR_NIGHT, duskK: DUSK_K, gain: NIGHT_GAIN, windowsOn: WINDOWS_ON, hours: NIGHT_T });
+  typeof gpuNightWGSL === 'function'
+    ? gpuNightWGSL({ night: NIGHT, hdrNight: HDR_NIGHT, duskK: DUSK_K, gain: NIGHT_GAIN, windowsOn: WINDOWS_ON, hours: NIGHT_T })
+    : { sky: '', tower: 'fn towerGlow(rel: vec3f) -> vec3f { return vec3f(0.0); }', grade: '', landmark: '',
+        add: 'fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, road: vec4f, area: vec4f, local: vec3f, hasRoad: bool) -> vec3f { return c; }' };
+// 昼の google と ?light= のために足した描き方（gpu-day-look.js）を読み込んでいるか（apple 専用のページでは読み込まない）
+const DAY_LOOK = typeof dayAerial === 'function';
 // 空の雲（gpu-clouds.js。takram の three-geospatial の雲を移したもの）。?clouds=0.4 などで雲の量（0〜1、既定 0.3）、
-// ?clouds=0 で雲の仕組みごとなし
-const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
+// ?clouds=0 で雲の仕組みごとなし。apple 専用のページでは雲を出さない（gpu-clouds.js も読み込まない）
+const CLOUDS = APPLE_ONLY ? 0 : Math.min(Math.max(num('clouds', 0.3), 0), 1);
 // 雲を出すか（画面のボタンと C キーで切り替える。選んだものはブラウザーに取っておく）
 let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } catch (e) { return true; } })();
-const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
+// 雲なしのときは、雲の影もかすみも雲のないもの
+const NO_CLOUD_WGSL = 'fn cloudShadow(rel: vec3f) -> f32 { return 1.0; }\nfn cloudAerial(rel: vec3f) -> Aer { return aerialAt(rel); }\n';
+const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: NO_CLOUD_WGSL, sky: '' };
 const ATMO_BASE_WGSL = (() => {
   let s = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
     .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
@@ -271,10 +200,10 @@ fn nightHaze() -> vec3f { return mix(NIGHT_HAZE, vec3f(0.036, 0.024, 0.018), 0.5
 // google では青い空の光が残る影（gpu-day-look.js の cloudShadeDay）
 fn cloudShade(c: vec3f, lit: f32, cs: f32) -> vec3f {
   // 色合いが apple の間は前のまま（線形で 3 割ほどまで、色は変えずに暗くする）
-  if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
-  return cloudShadeDay(c, lit, cs);
+${DAY_LOOK ? `  if (fr.cam0.w < 1.5) { return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0)); }
+  return cloudShadeDay(c, lit, cs);` : '  return c * mix(1.0, 0.55, (1.0 - cs) * clamp(lit, 0.0, 1.0));'}
 }
-` + DAY_CLOUD_SHADE_WGSL;
+` + (DAY_LOOK ? DAY_CLOUD_SHADE_WGSL : '');
 const ATMO_WGSL = ATMO_BASE_WGSL + /* wgsl */`
 @group(1) @binding(4) var aerT: texture_3d<f32>;
 @group(1) @binding(5) var aerS: texture_3d<f32>;
@@ -369,8 +298,8 @@ const WAVE_WIND = num('wind', 3), WAVE_ANIM_PARAM = params.get('waveAnim');
 const waveAnim = () => WATER && (WAVE_ANIM_PARAM === '1' || (WAVE_ANIM_PARAM !== '0' && look === 'google' && !!light));
 // 水面のシェーダーの部品（gpu-water.js の waterWaves、waterLin）
 const WATER_WGSL = gpuWaterWGSL({ light, hdr: HDR, wind: WAVE_WIND, num });
-// ?light= の光の描き直し（gpu-light.js）
-const LIGHT_WGSL = gpuLightWGSL({ light, night: NIGHT });
+// ?light= の光の描き直し（gpu-light.js）。?light= のないときは写真の色のまま
+const LIGHT_WGSL = light ? gpuLightWGSL({ light, night: NIGHT }) : 'fn lightRgb(c: vec3f, lit: f32, n: vec3f) -> vec3f { return c; }';
 // 季節の色（今のビューアの seasonTint を WGSL に）。色は線形の値で受け取って返す。pw は地球の座標での位置
 const SEASON_WGSL = season === undefined ? 'fn seasonLin(lin: vec3f, color: vec4f, pw: vec3f) -> vec3f { return lin; }' : /* wgsl */`
 fn fmodf(x: vec3f, y: f32) -> vec3f { return x - y * floor(x / y); }
@@ -666,7 +595,7 @@ ${HDR && !NIGHT ? dayOitUntoneWGSL(ATMO.aces) : ''}
   if (acc.a >= 1.0) { discard; }           // 木がない
   let r = textureLoad(revealT, c, 0).r;
   let col = acc.rgb / clamp(r, 1e-4 / 300.0, 5e4 / 300.0);
-  ${HDR && !NIGHT ? 'return vec4f(oitUntone(pow(clamp(col, vec3f(0.0), vec3f(1.0)), vec3f(2.2))), 1.0 - acc.a);' : 'return vec4f(col, 1.0 - acc.a);'}
+  ${HDR && !NIGHT ? 'return vec4f(oitUntoneHue(pow(clamp(col, vec3f(0.0), vec3f(1.0)), vec3f(2.2))), 1.0 - acc.a);' : 'return vec4f(col, 1.0 - acc.a);'}
 }`;
 const MIP_WGSL = /* wgsl */`
 @group(0) @binding(0) var samp: sampler;
@@ -1517,8 +1446,8 @@ function frameData(vp, pickM) {
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
   // 見るときは頂点が少ない）
   const far = h < 30 ? Math.sqrt(h * 1000 * (2 * 6371000 + h * 1000)) + 200000 : 0;
-  // かすみの強さはカメラの高さで変える（gpu-day-look.js の dayAerial）
-  const [aerFar, aerNear, aerKm] = dayAerial(h, ATMO, AERIAL_EXPLICIT);
+  // かすみの強さはカメラの高さで変える（gpu-day-look.js の dayAerial。かすみをかけない apple 専用のページでは使わない）
+  const [aerFar, aerNear, aerKm] = DAY_LOOK ? dayAerial(h, ATMO, AERIAL_EXPLICIT) : [ATMO.aerial, ATMO.aerialNear, ATMO.aerialKm];
   f.set([...mul(up, 6360 + h), mode, ...sun, far, ...ATMO.balance, ATMO.exposure * (NIGHTLIKE ? 1 + (0.15 - 1) * DUSK_K : 1), aerFar, aerNear, aerKm, ATMO.grey]);
   f.set(mat4inv(vp), 16);
   f.set(pickM || IDENTITY, 32);
@@ -2470,71 +2399,21 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 // 波だけが動いている間（カメラは止まっている）は、元の大きさのまま MSAA を使わず 1 倍で描く（止まった画面を MSAA 4 倍で
 // 描き続けると、東京タワーのまわりの夕方で 1 コマ 50 ms ほどかかり、GPU が休めなかった）。テクスチャは初めて使うときに作る
 let animTex = null;
-const bloom = BLOOM ? makeBloom(device, format, NIGHTLIKE, HDR, ATMO.aces) : null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, HDR ? SCENE_FMT : format, HDR) : null;
-// 浮動小数点の画面に明るさの曲線をかけて画面の色に戻すパイプライン（にじみを使わないとき。?bloom=0 や apple の昼）
-const hdrTonePipe = HDR ? (() => {
-  const m = device.createShaderModule({ code: /* wgsl */`
-@group(0) @binding(0) var samp: sampler;
-@group(0) @binding(1) var tex: texture_2d<f32>;
-struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
-@vertex fn vs(@builtin(vertex_index) i: u32) -> V {
-  let p = vec2f(f32((i << 1u) & 2u), f32(i & 2u));
-  var o: V;
-  o.pos = vec4f(p * 2.0 - 1.0, 0.0, 1.0);
-  o.uv = vec2f(p.x, 1.0 - p.y);
-  return o;
-}
-@fragment fn fs(i: V) -> @location(0) vec4f {
-  var o = max(textureSample(tex, samp, i.uv).rgb, vec3f(0.0));
-  ${NIGHTLIKE ? `let oy = dot(o, vec3f(0.2126, 0.7152, 0.0722));
-  o = mix(o, vec3f(oy), smoothstep(2.5, 10.0, oy) * 0.45);` : ''}
-  o = ${ATMO.aces ? 'clamp((o * (2.51 * o + 0.03)) / (o * (2.43 * o + 0.59) + 0.14), vec3f(0.0), vec3f(1.0))' : '1.0 - exp(-o)'};
-  var srgb = pow(max(o, vec3f(0.0)), vec3f(1.0 / 2.2));
-  ${NIGHTLIKE ? `let ny = dot(srgb, vec3f(0.2126, 0.7152, 0.0722));
-  let nk = 1.0 - smoothstep(0.02, 0.1, ny);
-  srgb = srgb * mix(vec3f(1.0), vec3f(0.8, 0.95, 1.3), nk) + vec3f(0.0, 0.006, 0.014) * nk;` : ''}
-  return vec4f(srgb, 1.0);
-}` });
-  return device.createRenderPipeline({ layout: 'auto', vertex: { module: m, entryPoint: 'vs' },
-    fragment: { module: m, entryPoint: 'fs', targets: [{ format }] }, primitive: { topology: 'triangle-list' } });
-})() : null;
-// 夜景の間接光（gpu-night-gi.js）。?gi=0 で使わない、?gi=1.5 などで強さ（既定 1）
-const NIGHT_GI = NIGHT && params.get('gi') !== '0' ? Math.max(num('gi', 1), 0) : 0;
-const nightGI = NIGHT_GI > 0 && typeof makeNightGI === 'function' ? makeNightGI(device, SCENE_FMT, HDR_NIGHT) : null;
-// 水面の映り込み（gpu-reflect.js）。夜（明かり・空）と昼（建物・橋・雲、google または ?light= のみ）。?reflect=0 で使わない
+// 夜景と、昼の google・?light= のときに画面に足す効果（gpu-look-passes.js: 光のにじみ、浮動小数点の画面を画面の色に戻す
+// パイプライン、夜景の間接光、水面の映り込み、3D の霧、点の明かりのきらめき）。読み込んでいなければ使わない
 const wavesWGSL = WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'));
-const reflectNight = NIGHT && params.get('reflect') !== '0' ? makeReflect(device, SCENE_FMT, wavesWGSL, HDR, false) : null;
-const reflectDay = WATER && !NIGHT && params.get('reflect') !== '0' ? makeReflect(device, SCENE_FMT, wavesWGSL, HDR, true) : null;
-const activeReflect = () => reflectNight || (reflectDay && (look === 'google' || !!light) ? reflectDay : null);
-const activeBloom = () => !!(bloom && (NIGHTLIKE || BLOOM_EXPLICIT || look === 'google'));
-const REFLECT_K = num('reflect', 1) > 0 && params.get('reflect') !== '1' ? num('reflect', 1) : 1;
-// 映った明かり（明るい画素）の割合（?reflectLight=、0 で Fresnel のまま）
-const REFLECT_LIGHT = clamp(num('reflectLight', 0.6), 0, 1);
-// 夜景の 3D の霧と光のドーム（gpu-volfog.js）。?volfog=0 で使わない、?volfog=1.5 などで濃さ（既定 1）
-const VOL_FOG = NIGHT && params.get('volfog') !== '0' ? Math.max(num('volfog', 1), 0) : 0;
-const volFog = VOL_FOG > 0 && typeof makeVolFog === 'function' ? makeVolFog(device, SCENE_FMT, HDR_NIGHT) : null;
-// 夜景の点の明かりのきらめき（gpu-light-sprites.js）。?sprites=0 で使わない、?sprites=1.5 などで強さ（既定 1）
-const LIGHT_SPRITES = NIGHT && params.get('sprites') !== '0' ? Math.max(num('sprites', 1), 0) : 0;
-const lightSprites = LIGHT_SPRITES > 0 && typeof makeLightSprites === 'function' ? makeLightSprites(device, SCENE_FMT, HDR_NIGHT) : null;
-// 映り込みのパスに渡す値（frameData と同じ区切りの点と時刻）
-function reflectU(frame, w, h) {
+const looks = typeof makeLookPasses === 'function'
+  ? makeLookPasses(device, { format, sceneFmt: SCENE_FMT, params, num, wavesWGSL, waveView, waveSampler,
+    settings: { NIGHT, NIGHTLIKE, HDR, HDR_NIGHT, WATER, BLOOM, BLOOM_EXPLICIT, DUSK_K, ATMO } })
+  : { bloom: null, hdrTonePipe: null, any: false, activeBloom: () => false, apply: (enc, src) => src, applyOnce: (enc, src) => ({ src, chains: [] }) };
+const { bloom, hdrTonePipe } = looks;
+// 画面に足す効果に渡す値（frameData と同じ区切りの点と時刻、カメラのまわりの夜の明るさ、カメラの高さ）
+function screenU(frame, w, h) {
   const grid = cam.pos.map(v => Math.round(v / 20000) * 20000);
   return { vp: new Float32Array(frame.vp), ivp: new Float32Array(mat4inv(frame.vp)),
     nup: [...norm(grid), waveTimeNow],
-    ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, strength: REFLECT_K, light: REFLECT_LIGHT };
-}
-function giU(frame, w, h) {
-  const ru = reflectU(frame, w, h);
-  return { ivp: ru.ivp, near: ru.near, strength: NIGHT_GI * DUSK_K, time: ru.nup[3], cityGlow };
-}
-function volFogU(frame, w, h) {
-  const ru = reflectU(frame, w, h);
-  return { ivp: ru.ivp, nup: ru.nup, ngrid: ru.ngrid, near: ru.near, camAlt: Math.max(geodetic(cam.pos)[2], 0), strength: VOL_FOG * DUSK_K, cityGlow };
-}
-function spriteU(frame, w, h) {
-  const ru = reflectU(frame, w, h);
-  return { vp: ru.vp, ivp: ru.ivp, near: ru.near, strength: LIGHT_SPRITES * DUSK_K, time: ru.nup[3] };
+    ngrid: [...sub(cam.pos, grid), 2 * Math.tan(fovy(w / h) / 2) / h], near: frame.near, cityGlow, camAlt: Math.max(geodetic(cam.pos)[2], 0) };
 }
 // 光芒の太陽: 画面の位置 [u, v] と強さ。太陽が画面の外へ出るほど（画面の端から縦横の半分ほどで 0）、地平線の下 3° より低いほど弱め、
 // カメラの後ろなら 0
@@ -2565,7 +2444,7 @@ function resize() {
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
   // にじみや明るさの曲線などを足すときは、いったんこの画像に描いてから画面に重ねる
-  sceneTex = HDR || bloom || godrays || reflectNight || reflectDay || nightGI || volFog || lightSprites ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  sceneTex = HDR || godrays || looks.any ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
   depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
@@ -2834,12 +2713,8 @@ function render() {
     const f = waves ? animTex : fastTex, view = f.color.createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: f.depth.createView(), oit: f.oit, ms: false, out: view, size: [f.w, f.h], depthTex: f.depth }, query && query.set);
     // 光芒を足し（足した画面は光芒の側のテクスチャ）、にじみを足しながら（なければそのまま）画面に引き伸ばす
-    const sunR = godraySun(frame.vp), refl = activeReflect(), useBloom = activeBloom();
-    let base = f.color;
-    if (nightGI) base = nightGI.apply(enc, base, f.depth, false, f.w, f.h, giU(frame, f.w, f.h));
-    if (refl) base = refl.apply(enc, base, f.depth, false, f.w, f.h, waveView, waveSampler, reflectU(frame, f.w, f.h));
-    if (volFog) base = volFog.apply(enc, base, f.depth, false, f.w, f.h, volFogU(frame, f.w, f.h));
-    if (lightSprites) base = lightSprites.apply(enc, base, f.depth, false, f.w, f.h, spriteU(frame, f.w, f.h), f.color);
+    const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
+    const base = looks.apply(enc, f.color, f.depth, false, f.w, f.h, screenU(frame, f.w, f.h), f.color, look, light);
     const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
     if (useBloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
     else blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), screen);
@@ -2849,13 +2724,9 @@ function render() {
       depth: depthTex.createView(), oit: oitMain, ms: SAMPLES > 1 && !!ms, out: target, size: [W, H], depthTex }, query && query.set);
     if (sceneTex) {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
-      const sunR = godraySun(frame.vp), refl = activeReflect(), useBloom = activeBloom();
-      let src = sceneTex;
+      const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
       // 夜景の間接光・水面の映り込み・3D の霧・点の明かりのきらめき
-      if (nightGI) src = nightGI.apply(enc, src, depthTex, SAMPLES > 1, W, H, giU(frame, W, H));
-      if (refl) src = refl.apply(enc, src, depthTex, SAMPLES > 1, W, H, waveView, waveSampler, reflectU(frame, W, H));
-      if (volFog) src = volFog.apply(enc, src, depthTex, SAMPLES > 1, W, H, volFogU(frame, W, H));
-      if (lightSprites) src = lightSprites.apply(enc, src, depthTex, SAMPLES > 1, W, H, spriteU(frame, W, H), sceneTex);
+      let src = looks.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, screenU(frame, W, H), sceneTex, look, light);
       if (godrays) {
         if (HDR || useBloom) src = godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR) || src;
         else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
@@ -2898,7 +2769,7 @@ async function shot(SW, SH) {
   const color = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const depth = device.createTexture({ size: [SW, SH], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const dpr = devicePixelRatio || 1;
-  let oit = null, scene = null, chain = null, gchain = null, gichain = null, rchain = null, vchain = null, schain = null;
+  let oit = null, scene = null, chain = null, gchain = null, extra = null;
   const cssH = Math.min(SH / dpr, canvas.clientHeight * 2);
   shooting = { SW, SH, cssH };
   try {
@@ -2918,16 +2789,13 @@ async function shot(SW, SH) {
     device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
     const enc = device.createCommandEncoder();
     oit = oitTextures(SW, SH, 1);
-    if (HDR || bloom || godrays || reflectNight || reflectDay || nightGI || volFog || lightSprites) scene = device.createTexture({ size: [SW, SH], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    if (HDR || godrays || looks.any) scene = device.createTexture({ size: [SW, SH], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const view = (scene || color).createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: depth.createView(), oit, ms: false, out: view, size: [SW, SH], depthTex: depth });
     if (scene) {
-      const refl = activeReflect(), useBloom = activeBloom();
-      let src = scene;
-      if (nightGI) { gichain = nightGI.applyOnce(enc, src, depth, false, SW, SH, giU(frame, SW, SH)); src = gichain.tex; }
-      if (refl) { rchain = refl.applyOnce(enc, src, depth, false, SW, SH, waveView, waveSampler, reflectU(frame, SW, SH)); src = rchain.tex; }
-      if (volFog) { vchain = volFog.applyOnce(enc, src, depth, false, SW, SH, volFogU(frame, SW, SH)); src = vchain.tex; }
-      if (lightSprites) { schain = lightSprites.applyOnce(enc, src, depth, false, SW, SH, spriteU(frame, SW, SH), scene); src = schain.tex; }
+      const useBloom = looks.activeBloom(look);
+      extra = looks.applyOnce(enc, scene, depth, SW, SH, screenU(frame, SW, SH), scene, look, light);
+      let src = extra.src;
       const sunR = godraySun(frame.vp);
       if (godrays) {
         gchain = godrays.applyOnce(enc, src, depth, false, SW, SH, sunR, (HDR || useBloom) ? undefined : color.createView());
@@ -2954,7 +2822,7 @@ async function shot(SW, SH) {
     c.getContext('2d').putImageData(img, 0, 0);
     return c;
   } finally {
-    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (gichain) gichain.destroy(); if (rchain) rchain.destroy(); if (vchain) vchain.destroy(); if (schain) schain.destroy();
+    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (extra) extra.chains.forEach(c => c.destroy());
     shooting = null; sel = null; dirty = true;
   }
 }
@@ -2985,7 +2853,8 @@ Object.assign(GE, {
   redraw: () => { dirty = true; }, rendered: () => rendered,
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
-  look: () => look, setLook: name => {
+  look: () => look, appleOnly: APPLE_ONLY, setLook: name => {
+    if (APPLE_ONLY) return;
     look = name; try { localStorage.setItem('look', name); } catch (e) { /* */ }
     // apple と google で画面の形式（HDR）が変わるときは、読み込み直して描き方を作り直す（?look= があれば書き換える）
     if (params.get('hdr') !== '0' && !light && ATMOSPHERE && (name === 'google') !== HDR) {

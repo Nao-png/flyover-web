@@ -255,12 +255,15 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `flyover/osm.py` | Roads for the night view's street lights (reads OpenStreetMap vector tiles and draws the roads in a tile's area as an image) |
 | `flyover/earth/index.html`, `earth.js` | The CesiumJS viewer |
 | `flyover/earth/gpu.html`, `gpu-*.js` | The WebGPU viewer |
+| `flyover/earth/gpu-apple.html` | The WebGPU viewer's apple-only page (only daylight apple without `?light=`. With `<html data-look="apple">`, gpu-render.js does not use look switching, clouds, `?light=`, the night view or season colors, and gpu-night.js, gpu-light.js, gpu-day-look.js, gpu-look-passes.js, gpu-clouds.js and others are not loaded) |
 | `flyover/earth/hevc.js` | HEVC decoding (a worker used by both viewers) |
 | `flyover/earth/c3m.js`, `r3d.js` | The browser versions of the C3M and R3D readers (workers for `?raw=1` in the WebGPU viewer) |
 | `flyover/earth/native-wasm.js`, `native.wasm`, `flyover/_native_wasm.c` | WebAssembly versions of parts of that decoding (built with `clang --target=wasm32`; the command is at the top of `_native_wasm.c`) |
 | `flyover/earth/gpu-night.js` | Night lights for the WebGPU viewer (windows, street lights, shop fronts, cars, aviation lights), the night sky and the Tokyo Tower lighting |
 | `flyover/earth/gpu-light.js` | Relighting for `?light=` in the WebGPU viewer (removes the shadows from the photos and lights them with the current light) |
 | `flyover/earth/gpu-water.js` | Water for the WebGPU viewer (computing the wave image, sky reflection and sun glint) |
+| `flyover/earth/gpu-settings.js` | The WebGPU viewer's look settings (decides the light, night view, water, shadows, bloom and light shafts from `?light=`, `?atmo=`, `?hdr=`, `?bloom=` and so on) |
+| `flyover/earth/gpu-look-passes.js` | The screen effects the WebGPU viewer adds for the night view and for daylight with google or `?light=` (bloom, night indirect light, reflections on water, 3D fog, sparkle of point lights) in one place |
 | `flyover/earth/gpu-bloom.js` | The glow (bloom) of the WebGPU viewer's night view |
 | `flyover/earth/gpu-godrays.js` | Screen-space light shafts for the WebGPU viewer |
 | `flyover/earth/gpu-reflect.js` | Reflections on water for the WebGPU viewer (at night, and in daylight with google or `?light=`) |
@@ -301,6 +304,7 @@ pip install playwright                   # uses the installed Chrome
 python scripts/check_look.py             # compare with the record
 python scripts/check_look.py --cases all # also the google and ?light= places (for changes that should not change the look)
 python scripts/check_look.py --save      # record again after changing the look on purpose
+python scripts/check_look.py --page gpu-apple.html  # whether the apple-only page draws the same as gpu.html's record
 ```
 
 It starts its own `earth.py` server and fetches tiles missing from `cache/` from Apple. In pytest it runs only with `FLYOVER_LOOK_TEST=1` (`tests/test_look.py`).

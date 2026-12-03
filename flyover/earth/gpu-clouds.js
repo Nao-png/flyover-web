@@ -711,8 +711,6 @@ fn overPix(i: SkyV, dim: vec2i) -> vec2i {
 `;
   return { fns, sky, shadowCS, genCS: GPU_CLOUD_NOISE_WGSL };
 }
-// 雲なし（?clouds=0）のとき
-const GPU_NO_CLOUD_WGSL = 'fn cloudShadow(rel: vec3f) -> f32 { return 1.0; }\nfn cloudAerial(rel: vec3f) -> Aer { return aerialAt(rel); }\n';
 
 // ノイズのテクスチャーを作る計算シェーダー（takram の cloudShape.frag、cloudShapeDetail.frag、localWeather.frag、
 // turbulence.frag と、その元の TileableVolumeNoise と GLM の Perlin ノイズ）。形のノイズは重いので、z を何回かに
