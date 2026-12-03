@@ -39,7 +39,11 @@ fn cloudShadeLin(lit: f32, cs: f32) -> vec3f {
 }
 `;
 
-// 明るさの曲線の逆（gpu-atmo.js の untone と同じ式）。木を重ねるシェーダーには大気の部品が入っていないので、ここで持つ
+// 明るさの曲線の逆（gpu-atmo.js の untone と同じ式）。木を重ねるシェーダーには大気の部品が入っていないので、ここで持つ。
+// oitUntoneHue: 明るい色（いちばん大きい成分が 0.7〜0.95 より上）だけ、色ごとではなく明るさで戻し、色の比はそのままにする。
+// 色ごとに戻すと、白に近い色（白線や標識のスプラット）は 1 に近い色の成分だけが何倍にも大きくなり（0.95 で 3 倍ほど、
+// 0.999 で 7 倍ほど）、半分透けた所で下の画面と重ねると青だけが強く残って、青く光って見えた。暗い色（木の葉）は前のまま
+// （明るさで戻すと、緑が青っぽく濃くなった）
 function dayOitUntoneWGSL(aces) {
   return `fn oitUntone(y0: vec3f) -> vec3f {
   ${aces ? `let y = min(y0, vec3f(0.999));
@@ -48,6 +52,11 @@ function dayOitUntoneWGSL(aces) {
   let c = y * 0.14;
   return (-b - sqrt(max(b * b - 4.0 * a * c, vec3f(0.0)))) / (2.0 * a);`
   : 'return -log(max(1.0 - y0, vec3f(1e-4)));'}
+}
+fn oitUntoneHue(c: vec3f) -> vec3f {
+  let l = max(dot(c, vec3f(0.2126, 0.7152, 0.0722)), 1e-5);
+  let hi = smoothstep(0.7, 0.95, max(max(c.r, c.g), c.b));
+  return mix(oitUntone(c), c * (oitUntone(vec3f(l)).x / l), hi);
 }`;
 }
 
