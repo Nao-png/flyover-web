@@ -257,6 +257,9 @@ python scripts/serve.py out                                          # http://lo
 | `flyover/earth/hevc.js` | HEVC の展開（両方のビューアで使うワーカー） |
 | `flyover/earth/c3m.js`、`r3d.js` | C3M・R3D の読み取りのブラウザ版（WebGPU 版の `?raw=1` で使うワーカー） |
 | `flyover/earth/native-wasm.js`、`native.wasm`、`flyover/_native_wasm.c` | その展開の一部の WebAssembly 版（`clang --target=wasm32` で作る。作り方は `_native_wasm.c` の先頭） |
+| `flyover/earth/gpu-night.js` | WebGPU 版の夜景の明かり（窓・街灯・店先・車・航空障害灯）、夜空、東京タワーのライトアップ |
+| `flyover/earth/gpu-light.js` | WebGPU 版の `?light=` の光の描き直し（写真の影を取り除いて今の光で照らす） |
+| `flyover/earth/gpu-water.js` | WebGPU 版の水面（波の画像の計算、空の映り込みと太陽の照り返し） |
 | `flyover/earth/gpu-bloom.js` | WebGPU 版の光のにじみ（夜景） |
 | `flyover/earth/gpu-godrays.js` | WebGPU 版の画面の上の光芒 |
 | `flyover/earth/gpu-reflect.js` | WebGPU 版の水面の映り込み（夜と、昼の google・`?light=`） |
