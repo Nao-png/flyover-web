@@ -128,8 +128,11 @@ def compare(ref, got):
 
 
 def run(save=False, which="apple", root=ROOT, cache=None, page="gpu.html"):
-    # apple 専用のページ（gpu-apple.html）は apple の場所だけ。記録は gpu.html で取ったものと比べる
-    cases = [c for c in CASES if (which == "all" and page == "gpu.html") or c[4] == "apple"]
+    # apple 専用のページ（gpu-apple.html）は雲を出さないので、apple の雲なしの場所だけ。記録は gpu.html で取ったものと比べる
+    if page == "gpu.html":
+        cases = [c for c in CASES if which == "all" or c[4] == "apple"]
+    else:
+        cases = [c for c in CASES if c[4] == "apple" and not c[3]]
     if save and page != "gpu.html":
         raise SystemExit("記録は gpu.html で取る")
     proc, port = start_server(root, cache or os.path.join(ROOT, "cache"))

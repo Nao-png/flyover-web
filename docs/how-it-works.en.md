@@ -255,7 +255,7 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `flyover/osm.py` | Roads for the night view's street lights (reads OpenStreetMap vector tiles and draws the roads in a tile's area as an image) |
 | `flyover/earth/index.html`, `earth.js` | The CesiumJS viewer |
 | `flyover/earth/gpu.html`, `gpu-*.js` | The WebGPU viewer |
-| `flyover/earth/gpu-apple.html` | The WebGPU viewer's apple-only page (only daylight apple without `?light=`. With `<html data-look="apple">`, gpu-render.js does not use look switching, `?light=`, the night view or season colors, and gpu-night.js, gpu-light.js, gpu-day-look.js, gpu-look-passes.js and others are not loaded) |
+| `flyover/earth/gpu-apple.html` | The WebGPU viewer's apple-only page (only daylight apple without `?light=`. With `<html data-look="apple">`, gpu-render.js does not use look switching, clouds, `?light=`, the night view or season colors, and gpu-night.js, gpu-light.js, gpu-day-look.js, gpu-look-passes.js, gpu-clouds.js and others are not loaded) |
 | `flyover/earth/hevc.js` | HEVC decoding (a worker used by both viewers) |
 | `flyover/earth/c3m.js`, `r3d.js` | The browser versions of the C3M and R3D readers (workers for `?raw=1` in the WebGPU viewer) |
 | `flyover/earth/native-wasm.js`, `native.wasm`, `flyover/_native_wasm.c` | WebAssembly versions of parts of that decoding (built with `clang --target=wasm32`; the command is at the top of `_native_wasm.c`) |

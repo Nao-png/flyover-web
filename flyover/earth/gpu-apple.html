@@ -2,7 +2,7 @@
 <html lang="ja" data-look="apple">
 <head>
 <!-- WebGPU 版のビューアの apple 専用のページ: ?light= のない昼の apple（Apple マップの色合いそのもの）だけを描く。
-     色合いの切り替え・?light=・夜景・季節の色と、そのためのファイル（gpu-night.js など）は読み込まない（すべて使うのは gpu.html） -->
+     色合いの切り替え・雲・?light=・夜景・季節の色と、そのためのファイル（gpu-night.js、gpu-clouds.js など）は読み込まない（すべて使うのは gpu.html） -->
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Flyover Earth（WebGPU・Apple）</title>
@@ -91,7 +91,6 @@
           <dt>U</dt><dd>真上から見る</dd>
           <dt>R</dt><dd>北を上にして真上から（リセット）</dd>
           <dt>O</dt><dd>2D と 3D を切り替え</dd>
-          <dt>C</dt><dd>雲を出す・消す</dd>
           <dt>P</dt><dd>スクリーンショットを保存（PNG）</dd>
           <dt>Shift + P</dt><dd>4K（3840×2160）で保存</dd>
           <dt>Space</dt><dd>動きを止める</dd>
@@ -101,14 +100,13 @@
       </section>
     </div>
     <p class="note">Flyover（3D）のある所では、寄っていくと 3D の街が読み込まれます。</p>
-    <p class="note">このページは Apple マップの色合いだけです。大気ありの色合い・?light=（朝・夕方・夜景など）・?season= は <a href="gpu.html">gpu.html</a> で使えます。</p>
+    <p class="note">このページは Apple マップの色合いだけで、雲も出しません。大気ありの色合い・雲・?light=（朝・夕方・夜景など）・?season= は <a href="gpu.html">gpu.html</a> で使えます。</p>
   </div>
 </div>
 
 <script src="gpu-math.js"></script>
 <script src="gpu-atmo.js"></script>
 <script src="gpu-godrays.js"></script>
-<script src="gpu-clouds.js"></script>
 <script src="gpu-settings.js"></script>
 <script src="gpu-water.js"></script>
 <script src="gpu-render.js"></script>

@@ -41,7 +41,7 @@ python scripts/earth.py --r3d
 | URL | ビューア |
 |---|---|
 | http://localhost:8000/gpu.html | **WebGPU 版**（おすすめ）。軽く、新しい Flyover の HEVC の写真を GPU の専用回路で展開します |
-| http://localhost:8000/gpu-apple.html | WebGPU 版の apple 専用のページ。Apple マップの色合いだけで、大気ありの色合い・`?light=`（朝・夕方・夜景など）・`?season=` のためのファイルを読み込みません |
+| http://localhost:8000/gpu-apple.html | WebGPU 版の apple 専用のページ。Apple マップの色合いだけで雲も出さず、大気ありの色合い・雲・`?light=`（朝・夕方・夜景など）・`?season=` のためのファイルを読み込みません |
 | http://localhost:8000/ | CesiumJS 版（WebGL）。WebGPU が使えないブラウザ向け |
 
 - `--r3d` を付けると、新しい Flyover のある所はそれを使い、ない所だけ今までのもので表示します。付けなければ今までの Flyover だけです

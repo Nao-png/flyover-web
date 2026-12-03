@@ -150,11 +150,13 @@ const { sky: NIGHT_SKY_WGSL, tower: TOWER_WGSL, grade: NIGHT_GRADE_WGSL, landmar
 // 昼の google と ?light= のために足した描き方（gpu-day-look.js）を読み込んでいるか（apple 専用のページでは読み込まない）
 const DAY_LOOK = typeof dayAerial === 'function';
 // 空の雲（gpu-clouds.js。takram の three-geospatial の雲を移したもの）。?clouds=0.4 などで雲の量（0〜1、既定 0.3）、
-// ?clouds=0 で雲の仕組みごとなし
-const CLOUDS = Math.min(Math.max(num('clouds', 0.3), 0), 1);
+// ?clouds=0 で雲の仕組みごとなし。apple 専用のページでは雲を出さない（gpu-clouds.js も読み込まない）
+const CLOUDS = APPLE_ONLY ? 0 : Math.min(Math.max(num('clouds', 0.3), 0), 1);
 // 雲を出すか（画面のボタンと C キーで切り替える。選んだものはブラウザーに取っておく）
 let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } catch (e) { return true; } })();
-const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: GPU_NO_CLOUD_WGSL, sky: '' };
+// 雲なしのときは、雲の影もかすみも雲のないもの
+const NO_CLOUD_WGSL = 'fn cloudShadow(rel: vec3f) -> f32 { return 1.0; }\nfn cloudAerial(rel: vec3f) -> Aer { return aerialAt(rel); }\n';
+const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: NO_CLOUD_WGSL, sky: '' };
 const ATMO_BASE_WGSL = (() => {
   let s = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
     .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
@@ -593,7 +595,7 @@ ${HDR && !NIGHT ? dayOitUntoneWGSL(ATMO.aces) : ''}
   if (acc.a >= 1.0) { discard; }           // 木がない
   let r = textureLoad(revealT, c, 0).r;
   let col = acc.rgb / clamp(r, 1e-4 / 300.0, 5e4 / 300.0);
-  ${HDR && !NIGHT ? 'return vec4f(oitUntone(pow(clamp(col, vec3f(0.0), vec3f(1.0)), vec3f(2.2))), 1.0 - acc.a);' : 'return vec4f(col, 1.0 - acc.a);'}
+  ${HDR && !NIGHT ? 'return vec4f(oitUntoneHue(pow(clamp(col, vec3f(0.0), vec3f(1.0)), vec3f(2.2))), 1.0 - acc.a);' : 'return vec4f(col, 1.0 - acc.a);'}
 }`;
 const MIP_WGSL = /* wgsl */`
 @group(0) @binding(0) var samp: sampler;
