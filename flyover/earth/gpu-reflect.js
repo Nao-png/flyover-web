@@ -152,14 +152,20 @@ fn hash2(q: vec2f) -> f32 {
       primitive: { topology: 'triangle-list' } });
     return (pipes[k] = { layout, pipe });
   };
+  const mkOut = (w, h) => {
+    const tex = device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    const o = { w, h, tex, texView: tex.createView(),
+      ubuf: device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      f: new Float32Array(48), bgCache: { ms: new WeakMap(), one: new WeakMap() } };
+    o.destroy = () => { o.tex.destroy(); o.ubuf.destroy(); };
+    return o;
+  };
   const outs = [];
   const outFor = (w, h) => {
     const hit = outs.find(o => o.w === w && o.h === h);
     if (hit) return hit;
     if (outs.length >= 2) outs.shift().destroy();
-    const o = { w, h, tex: device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }),
-      ubuf: device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) };
-    o.destroy = () => { o.tex.destroy(); o.ubuf.destroy(); };
+    const o = mkOut(w, h);
     outs.push(o);
     return o;
   };
@@ -167,22 +173,28 @@ fn hash2(q: vec2f) -> f32 {
   // u: { vp, ivp, nup: [x, y, z, 時刻], ngrid: [x, y, z, 1 画素の角度], near, strength, light（明かりに当たったときの割合） }。own は使い捨ての出力（スクリーンショット用）
   function apply(enc, src, depthTex, ms, w, h, waveView, waveSampler, u, own) {
     const P = forMs(ms), o = own || outFor(w, h);
-    const f = new Float32Array(48);
-    f.set(u.vp, 0); f.set(u.ivp, 16); f.set(u.nup, 32); f.set(u.ngrid, 36); f.set([u.near, u.strength, u.light, 0], 40);
+    const f = o.f;
+    f.set(u.vp, 0); f.set(u.ivp, 16); f.set(u.nup, 32); f.set(u.ngrid, 36);
+    f[40] = u.near; f[41] = u.strength; f[42] = u.light; f[43] = 0;
     device.queue.writeBuffer(o.ubuf, 0, f);
-    const bind = device.createBindGroup({ layout: P.layout, entries: [
-      { binding: 0, resource: src.createView() }, { binding: 1, resource: { buffer: o.ubuf } },
-      { binding: 2, resource: depthTex.createView({ aspect: 'depth-only' }) },
-      { binding: 3, resource: waveView }, { binding: 4, resource: waveSampler }] });
-    const r = enc.beginRenderPass({ colorAttachments: [{ view: o.tex.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
+    const mCache = o.bgCache[ms ? 'ms' : 'one'];
+    let dMap = mCache.get(src);
+    if (!dMap) { dMap = new WeakMap(); mCache.set(src, dMap); }
+    let bind = dMap.get(depthTex);
+    if (!bind) {
+      bind = device.createBindGroup({ layout: P.layout, entries: [
+        { binding: 0, resource: src.createView() }, { binding: 1, resource: { buffer: o.ubuf } },
+        { binding: 2, resource: depthTex.createView({ aspect: 'depth-only' }) },
+        { binding: 3, resource: waveView }, { binding: 4, resource: waveSampler }] });
+      dMap.set(depthTex, bind);
+    }
+    const r = enc.beginRenderPass({ colorAttachments: [{ view: o.texView, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
     r.setPipeline(P.pipe); r.setBindGroup(0, bind); r.draw(3); r.end();
     return o.tex;
   }
   // スクリーンショット用: 別の大きさの出力を作って使い、使い終えたら捨てる
   function applyOnce(enc, src, depthTex, ms, w, h, waveView, waveSampler, u) {
-    const o = { w, h, tex: device.createTexture({ size: [w, h], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }),
-      ubuf: device.createBuffer({ size: 256, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) };
-    o.destroy = () => { o.tex.destroy(); o.ubuf.destroy(); };
+    const o = mkOut(w, h);
     apply(enc, src, depthTex, ms, w, h, waveView, waveSampler, u, o);
     return o;
   }

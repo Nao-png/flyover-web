@@ -82,6 +82,8 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     return (pipes[k] = { layout, mask: pipe('fsMask', LOW), blur: pipe('fsBlur', LOW), comp: pipe('fsComp', format) });
   };
   const dummy = device.createTexture({ size: [1, 1], format: LOW, usage: GPUTextureUsage.TEXTURE_BINDING });
+  const dummyView = dummy.createView();
+  const SPANS = [0, 0.85 / (TAPS * TAPS), 0.85 / TAPS, 0.85, 0];
   // 大きさごとの低い解像度のテクスチャ 2 枚と、足したあとの画面（にじみを続けて掛けるとき用）
   const chains = [];
   const chainFor = (w, h) => {
@@ -90,8 +92,12 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
     if (chains.length >= 2) chains.shift().destroy();
     const lw = Math.max(1, Math.round(w / 4)), lh = Math.max(1, Math.round(h / 4));
     const mk = (fmt, cw, ch) => device.createTexture({ size: [cw, ch], format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
-    const c = { w, h, a: mk(LOW, lw, lh), b: mk(LOW, lw, lh), out: mk(format, w, h),
-      ubuf: device.createBuffer({ size: 256 * 5, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }) };
+    const a = mk(LOW, lw, lh), b = mk(LOW, lw, lh), out = mk(format, w, h);
+    const udata = new Float32Array(64 * 5);
+    for (let s = 0; s < 5; s++) { udata[s * 64 + 4] = SPANS[s]; udata[s * 64 + 8] = MASK_WIDTH; udata[s * 64 + 9] = w / h; udata[s * 64 + 10] = MASK_LUM; }
+    const c = { w, h, a, b, out, aView: a.createView(), bView: b.createView(), outView: out.createView(),
+      ubuf: device.createBuffer({ size: 256 * 5, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }),
+      udata, bgCache: { ms: new WeakMap(), one: new WeakMap() } };
     c.destroy = () => { c.a.destroy(); c.b.destroy(); c.out.destroy(); c.ubuf.destroy(); };
     chains.push(c);
     return c;
@@ -101,25 +107,35 @@ struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
   function apply(enc, src, depthTex, ms, w, h, sun, dst, own) {
     if (!sun || !(sun[2] > 0)) return false;
     const P = forMs(ms), c = own || chainFor(w, h);
-    const view = dst || c.out.createView();
-    const dv = depthTex.createView({ aspect: 'depth-only' });
-    let slot = 0;
-    const pass = (pipe, target, rays, span) => {
-      device.queue.writeBuffer(c.ubuf, slot * 256, new Float32Array([sun[0], sun[1], 0, sun[2], span, 0, 0, 0, MASK_WIDTH, w / h, MASK_LUM, 0]));
-      const bind = device.createBindGroup({ layout: P.layout, entries: [
-        { binding: 0, resource: src.createView() }, { binding: 1, resource: samp },
-        { binding: 2, resource: { buffer: c.ubuf, offset: slot * 256, size: 48 } },
-        { binding: 3, resource: (rays || dummy).createView() }, { binding: 4, resource: dv }] });
-      slot++;
+    const view = dst || c.outView;
+    for (let s = 0; s < 5; s++) {
+      const o = s * 64;
+      c.udata[o] = sun[0]; c.udata[o + 1] = sun[1]; c.udata[o + 3] = sun[2];
+    }
+    device.queue.writeBuffer(c.ubuf, 0, c.udata);
+    const mCache = c.bgCache[ms ? 'ms' : 'one'];
+    let dMap = mCache.get(src);
+    if (!dMap) { dMap = new WeakMap(); mCache.set(src, dMap); }
+    let bgs = dMap.get(depthTex);
+    if (!bgs) {
+      const sv = src.createView(), dv = depthTex.createView({ aspect: 'depth-only' });
+      const raysV = [dummyView, c.aView, c.bView, c.aView, c.bView];
+      bgs = raysV.map((rv, s) => device.createBindGroup({ layout: P.layout, entries: [
+        { binding: 0, resource: sv }, { binding: 1, resource: samp },
+        { binding: 2, resource: { buffer: c.ubuf, offset: s * 256, size: 48 } },
+        { binding: 3, resource: rv }, { binding: 4, resource: dv }] }));
+      dMap.set(depthTex, bgs);
+    }
+    const run = (pipe, target, bind) => {
       const r = enc.beginRenderPass({ colorAttachments: [{ view: target, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
       r.setPipeline(pipe); r.setBindGroup(0, bind); r.draw(3); r.end();
     };
     // 入れ子のぼかし: 1 回目は太陽までの距離の 0.85 / TAPS² の長さ、2 回目は 0.85 / TAPS、3 回目は 0.85
-    pass(P.mask, c.a.createView(), null, 0);
-    pass(P.blur, c.b.createView(), c.a, 0.85 / (TAPS * TAPS));
-    pass(P.blur, c.a.createView(), c.b, 0.85 / TAPS);
-    pass(P.blur, c.b.createView(), c.a, 0.85);
-    pass(P.comp, view, c.b, 0);
+    run(P.mask, c.aView, bgs[0]);
+    run(P.blur, c.bView, bgs[1]);
+    run(P.blur, c.aView, bgs[2]);
+    run(P.blur, c.bView, bgs[3]);
+    run(P.comp, view, bgs[4]);
     return dst ? true : c.out;
   }
   // スクリーンショット用: 別の大きさのテクスチャを作って使い、使い終えたら捨てる

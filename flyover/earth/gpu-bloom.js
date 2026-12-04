@@ -90,8 +90,9 @@ fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0)
   const pre = pipe('fsPre', HDR), down = pipe('fsDown', HDR), up = pipe('fsUp', HDR, add), comp = pipe('fsComp', format);
   const samp = device.createSampler({ magFilter: 'linear', minFilter: 'linear' });
   const dummy = device.createTexture({ size: [1, 1], format: HDR, usage: GPUTextureUsage.TEXTURE_BINDING });
+  const dummyView = dummy.createView();
 
-  // 大きさごとの段のテクスチャ。止まっているときと動かしている間（縮めて描く）の 2 つの大きさを覚えておく
+  // 大きさごとの段のテクスチャとバインドグループ。止まっているときと動かしている間の 2 つの大きさを覚えておく
   const chains = [];
   let chain = null;
   const chainFor = (w, h) => {
@@ -105,30 +106,53 @@ fn hot(uv: vec2f) -> vec3f { return max(textureSampleLevel(bloom, samp, uv, 0.0)
         usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }));
       if (cw === 1 && ch === 1) break;
     }
-    // パスごとの値（読む画像の 1 画素の大きさ、しきい値、強さ）。パスの数だけ 256 バイトずつ
-    const ubuf = device.createBuffer({ size: 256 * (tex.length * 2 + 1), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
-    chain = { w, h, tex, ubuf, destroy: () => { tex.forEach(t => t.destroy()); ubuf.destroy(); } };
+    const views = tex.map(t => t.createView());
+    const n = tex.length, slots = n * 2;
+    // パスごとの値（読む画像の 1 画素の大きさ、しきい値、強さ）。パスの数だけ 256 バイトずつまとめて 1 回で書く
+    const ubuf = device.createBuffer({ size: 256 * (n * 2 + 1), usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    const udata = new Float32Array(64 * slots);
+    const dims = [[w, h]];
+    for (let l = 1; l < n; l++) dims.push([tex[l - 1].width, tex[l - 1].height]);
+    for (let l = n - 2; l >= 0; l--) dims.push([tex[l + 1].width, tex[l + 1].height]);
+    dims.push([w, h]);
+    for (let s = 0; s < slots; s++) { udata[s * 64] = 1 / dims[s][0]; udata[s * 64 + 1] = 1 / dims[s][1]; }
+    const mkBG = (srcV, slot, bloomV) => device.createBindGroup({ layout, entries: [
+      { binding: 0, resource: srcV }, { binding: 1, resource: samp },
+      { binding: 2, resource: { buffer: ubuf, offset: slot * 256, size: 16 } },
+      { binding: 3, resource: bloomV }] });
+    // 内部の縮小・拡大パスのバインドグループはリサイズまで変わらないので先に作っておく
+    const downBG = [], upBG = [];
+    let s = 1;
+    for (let l = 1; l < n; l++) downBG.push(mkBG(views[l - 1], s++, dummyView));
+    for (let l = n - 2; l >= 0; l--) upBG.push(mkBG(views[l + 1], s++, dummyView));
+    const compSlot = s;
+    chain = { w, h, tex, views, ubuf, udata, slots, downBG, upBG, compSlot, mkBG, srcCache: new WeakMap(),
+      lastT: NaN, lastS: NaN, destroy: () => { tex.forEach(t => t.destroy()); ubuf.destroy(); } };
     chains.push(chain);
     return chain;
   };
   // src（画面の形式、TEXTURE_BINDING 付き）にのせたにじみを dst（画面の形式）に描く。w, h は src の大きさ
   function apply(enc, src, dst, w, h, threshold, strength, own) {
     const c = own || chainFor(w, h), n = c.tex.length;
-    let slot = 0;
-    const pass = (pipeline, view, from, fw, fh, bloomTex, load) => {
-      device.queue.writeBuffer(c.ubuf, slot * 256, new Float32Array([1 / fw, 1 / fh, threshold, strength]));
-      const bind = device.createBindGroup({ layout, entries: [
-        { binding: 0, resource: from.createView() }, { binding: 1, resource: samp },
-        { binding: 2, resource: { buffer: c.ubuf, offset: slot * 256, size: 16 } },
-        { binding: 3, resource: (bloomTex || dummy).createView() }] });
-      slot++;
+    if (c.lastT !== threshold || c.lastS !== strength) {
+      for (let s = 0; s < c.slots; s++) { c.udata[s * 64 + 2] = threshold; c.udata[s * 64 + 3] = strength; }
+      device.queue.writeBuffer(c.ubuf, 0, c.udata);
+      c.lastT = threshold; c.lastS = strength;
+    }
+    let sc = c.srcCache.get(src);
+    if (!sc) {
+      const sv = src.createView();
+      sc = { preBG: c.mkBG(sv, 0, dummyView), compBG: c.mkBG(sv, c.compSlot, c.views[0]) };
+      c.srcCache.set(src, sc);
+    }
+    const run = (pipeline, view, bind, load) => {
       const p = enc.beginRenderPass({ colorAttachments: [{ view, loadOp: load ? 'load' : 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
       p.setPipeline(pipeline); p.setBindGroup(0, bind); p.draw(3); p.end();
     };
-    pass(pre, c.tex[0].createView(), src, w, h);
-    for (let l = 1; l < n; l++) pass(down, c.tex[l].createView(), c.tex[l - 1], c.tex[l - 1].width, c.tex[l - 1].height);
-    for (let l = n - 2; l >= 0; l--) pass(up, c.tex[l].createView(), c.tex[l + 1], c.tex[l + 1].width, c.tex[l + 1].height, null, true);
-    pass(comp, dst, src, w, h, c.tex[0]);
+    run(pre, c.views[0], sc.preBG, false);
+    for (let l = 1; l < n; l++) run(down, c.views[l], c.downBG[l - 1], false);
+    for (let l = n - 2, j = 0; l >= 0; l--, j++) run(up, c.views[l], c.upBG[j], true);
+    run(comp, dst, sc.compBG, false);
   }
   // スクリーンショット用: 別の大きさの段を作って使い、使い終えたら捨てる
   function applyOnce(enc, src, dst, w, h, threshold, strength) {
