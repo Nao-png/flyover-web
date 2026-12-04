@@ -845,3 +845,217 @@ int32_t r3d_uv_prog_wasm(
     }
     return m;
 }
+
+/* ---------------- 5. C3M Traverse & Assemble ---------------- */
+static inline int32_t i16_wrap(int32_t x) {
+    return (int32_t)(int16_t)(x & 0xFFFF);
+}
+
+static inline void unpack_vtx_w(
+    const int32_t *a, const int32_t *res4, int32_t n4,
+    const int32_t *vtd, int32_t *vtx, int32_t nv,
+    uint8_t *seen, int32_t res1, int32_t av
+) {
+    int32_t idx3 = a[av];
+    int32_t h  = 3 * res4[wrap_i(nxt_i(idx3), n4)];
+    int32_t i_ = 3 * res4[wrap_i(prv_i(idx3), n4)];
+    int32_t j  = 3 * res4[wrap_i(idx3, n4)];
+    int32_t k  = 3 * res4[av];
+    for (int32_t c = 0; c < 3; c++) {
+        vtx[wrap_i(k + c, nv)] = i16_wrap(
+            vtx[wrap_i(h + c, nv)] + vtx[wrap_i(i_ + c, nv)]
+            - vtx[wrap_i(j + c, nv)] - vtd[wrap_i(k + c, nv)]
+        );
+    }
+    int32_t kv = (k >= 0) ? (k / 3) : -((-k + 2) / 3);
+    seen[wrap_i(kv, res1)] = 1;
+}
+
+__attribute__((export_name("c3m_traverse_wasm")))
+int32_t c3m_traverse_wasm(
+    const int32_t *a,
+    const int32_t *res4, int32_t n4,
+    const int32_t *res6,
+    const uint8_t *d8,
+    const uint8_t *d1,
+    const int32_t *vtd,
+    const int32_t *uvd,
+    int32_t res1,
+    int32_t res9,
+    int32_t res3Total,
+    int32_t *vtx,
+    int32_t *uv,
+    int32_t *res5,
+    int32_t *group,
+    uint8_t *seen,
+    int32_t *uvof,
+    uint8_t *done,
+    int32_t *stack,
+    int32_t *later
+) {
+    int32_t nv = res1 * 3;
+    int32_t n5 = res9 * 3;
+    for (int32_t i = 0; i < res1; i++) { seen[i] = 0; uvof[i] = -1; }
+    for (int32_t i = 0; i < res9; i++) { done[i] = 0; group[i] = 0; }
+    for (int32_t i = 0; i < nv; i++) vtx[i] = 0;
+    for (int32_t i = 0; i < res3Total * 2; i++) uv[i] = 0;
+    for (int32_t i = 0; i < n5; i++) res5[i] = 0;
+
+    int32_t nUv = 0;
+    int32_t ctrA = 0, ctrC = 0, ctrB = 0, ctrD = 0, ctd = 0, x = 0, v = 0;
+
+    for (;;) {
+        while (ctrC < res9 && done[ctrC] != 0) ctrC++;
+        if (ctrC == res9) break;
+        int32_t c3 = 3 * ctrC;
+        stack[ctrA++] = c3;
+        int32_t tri3[3] = { prv_i(c3), c3, nxt_i(c3) };
+        for (int32_t q = 0; q < 3; q++) {
+            int32_t e = res4[tri3[q]];
+            int32_t ew = wrap_i(e, res1);
+            for (int32_t c = 0; c < 3; c++) vtx[3 * ew + c] = vtd[wrap_i(3 * e + c, nv)];
+            seen[ew] = 1;
+        }
+        /* unpackUv(c3) */
+        {
+            int32_t r = nUv;
+            for (int32_t q = 0; q < 3; q++) {
+                int32_t idx = tri3[q];
+                uv[2 * r] = uvd[2 * r];
+                uv[2 * r + 1] = uvd[2 * r + 1];
+                res5[idx] = r;
+                uvof[wrap_i(res4[idx], res1)] = r;
+                r++;
+            }
+            nUv = r;
+        }
+        done[ctrC] = 1;
+        group[ctrC] = res6[ctrB++];
+        if ((ctd | ctrA) == 0) continue;
+        int32_t nb = ctrB;
+        int32_t restart = 0;
+        for (;;) {
+            int32_t nb01;
+            if (ctrA != 0) {
+                nb01 = nb;
+            } else {
+                int32_t cnt = ctd - 1;
+                for (;;) {
+                    v = later[cnt];
+                    x = done[v / 3];
+                    ctd--;
+                    if (ctd == 0) break;
+                    cnt--;
+                    if (x == 0) break;
+                }
+                if (x != 0) { ctrA = 0; ctrB = nb; restart = 1; break; }
+                for (int32_t i = 0; i < res1; i++) uvof[i] = -1;
+                if (seen[wrap_i(res4[v], res1)] == 0) {
+                    unpack_vtx_w(a, res4, n4, vtd, vtx, nv, seen, res1, v);
+                }
+                {
+                    int32_t r = nUv;
+                    int32_t tv3[3] = { prv_i(v), v, nxt_i(v) };
+                    for (int32_t q = 0; q < 3; q++) {
+                        int32_t idx = tv3[q];
+                        uv[2 * r] = uvd[2 * r];
+                        uv[2 * r + 1] = uvd[2 * r + 1];
+                        res5[idx] = r;
+                        uvof[wrap_i(res4[idx], res1)] = r;
+                        r++;
+                    }
+                    nUv = r;
+                }
+                ctrA = 1;
+                done[v / 3] = 1;
+                nb01 = nb + 1;
+                group[v / 3] = res6[nb];
+                stack[0] = v;
+            }
+            nb = nb01;
+            int32_t am1 = ctrA - 1;
+            int32_t cond = stack[ctrA - 1];
+            int32_t g6 = res6[nb01 - 1];
+            int32_t ii = cond;
+            for (;;) {
+                int32_t av = a[ii];
+                if (av >= 0 && done[av / 3] == 0) {
+                    int32_t i1 = prv_i(ii), i2 = nxt_i(ii);
+                    int32_t other = 1;
+                    if (d8[wrap_i(res4[i1], res1)] != 0 && d8[wrap_i(res4[i2], res1)] != 0) {
+                        ctrD++;
+                        if (d1[ctrD - 1] != 0) { later[ctd++] = av; other = 0; }
+                    }
+                    if (other) {
+                        int32_t t = wrap_i(res4[av], res1);
+                        if (seen[t] == 0) {
+                            unpack_vtx_w(a, res4, n4, vtd, vtx, nv, seen, res1, av);
+                        }
+                        int32_t r = uvof[t];
+                        if (r == -1) {
+                            int32_t an = a[av];
+                            int32_t n1 = res5[wrap_i(nxt_i(an), n5)];
+                            int32_t n2 = res5[wrap_i(prv_i(an), n5)];
+                            int32_t n3 = res5[wrap_i(an, n5)];
+                            r = nUv;
+                            int32_t nu  = i16_wrap(uv[2 * n1] + uv[2 * n2] - uv[2 * n3]);
+                            int32_t nvv = i16_wrap(uv[2 * n1 + 1] + uv[2 * n2 + 1] - uv[2 * n3 + 1]);
+                            uv[2 * r] = i16_wrap(nu - uvd[2 * r]);
+                            uv[2 * r + 1] = i16_wrap(nvv - uvd[2 * r + 1]);
+                            nUv = r + 1;
+                            uvof[t] = r;
+                        }
+                        res5[av] = r;
+                        res5[prv_i(av)] = res5[i2];
+                        res5[nxt_i(av)] = res5[i1];
+                        done[av / 3] = 1;
+                        group[av / 3] = g6;
+                        stack[am1++] = av;
+                    }
+                }
+                ii = nxt_i(ii);
+                if (ii == cond) break;
+            }
+            ctrA = am1;
+            if ((ctd | am1) == 0) { ctrB = nb; restart = 1; break; }
+        }
+        if (restart) continue;
+    }
+    return nUv;
+}
+
+__attribute__((export_name("c3m_assemble_wasm")))
+void c3m_assemble_wasm(
+    const float *in_verts, int32_t n_verts,
+    const float *in_uv,
+    const int32_t *faces,
+    const int32_t *res5,
+    const uint8_t *res8, int32_t n_res8,
+    int32_t nUv,
+    int32_t nF,
+    int32_t *fst,
+    int32_t *snd,
+    float *out_V,
+    float *out_UV,
+    int32_t *out_idx
+) {
+    for (int32_t i = 0; i < nUv; i++) fst[i] = 0;
+    for (int32_t c = 0; c < 3 * nF; c++) fst[res5[c]] = faces[c];
+    int32_t cb = 0, cf = 0;
+    for (int32_t i = 0; i < nUv; i++) {
+        if (res8[wrap_i(fst[i], n_res8)] != 0) snd[i] = nUv - (++cb);
+        else snd[i] = cf++;
+    }
+    for (int32_t i = 0; i < nUv; i++) {
+        int32_t s = snd[i];
+        int32_t f = wrap_i(fst[i], n_verts);
+        out_V[3 * s]     = in_verts[3 * f];
+        out_V[3 * s + 1] = in_verts[3 * f + 1];
+        out_V[3 * s + 2] = in_verts[3 * f + 2];
+        out_UV[2 * s]     = in_uv[2 * i];
+        out_UV[2 * s + 1] = in_uv[2 * i + 1];
+    }
+    for (int32_t c = 0; c < 3 * nF; c++) {
+        out_idx[c] = snd[res5[c]];
+    }
+}

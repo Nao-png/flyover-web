@@ -1,0 +1,90 @@
+// WebGPU 版のビューア（gpu.html / gpu-apple.html）の BC4/BC5 圧縮済みテクスチャ永続キャッシュ（OPFS）。
+// 一度 GPU で圧縮した Y（bc4-r-unorm）と UV（bc5-rg-unorm）のミップマップ全段バイト列を
+// Origin Private File System（flyover-bc-v1/）に保存し、再訪問時は HEVC 展開・Y/UV 変換・
+// ミップマップ生成・BC 圧縮を丸ごとスキップして writeTexture 一発で GPU へ戻す。
+// OPFS が使えない環境や ?opfs=0 のときは何もしない（安全に既存の HEVC 展開へフォールバック）。
+'use strict';
+
+function makeOpfsBcCache(enabled = true) {
+  const MAGIC = 0x31594342; // 'BCY1'
+  const DIR_NAME = 'flyover-bc-v1';
+  const MAX_PENDING_WRITES = 8;
+  const stats = { hits: 0, misses: 0, writes: 0, enabled: false };
+
+  let dirP = null;
+  let pendingWrites = 0;
+
+  if (enabled && typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
+    stats.enabled = true;
+    dirP = navigator.storage.getDirectory()
+      .then(root => root.getDirectoryHandle(DIR_NAME, { create: true }))
+      .catch(() => { stats.enabled = false; return null; });
+  }
+
+  const safeName = key => key.replace(/[^a-zA-Z0-9._-]/g, '_') + '.bcy';
+
+  async function get(key) {
+    if (!dirP) return null;
+    try {
+      const dir = await dirP;
+      if (!dir) return null;
+      const fh = await dir.getFileHandle(safeName(key));
+      const file = await fh.getFile();
+      const buf = await file.arrayBuffer();
+      if (buf.byteLength < 28) return null;
+      const dv = new DataView(buf);
+      if (dv.getUint32(0, true) !== MAGIC) return null;
+      const w = dv.getUint32(4, true), h = dv.getUint32(8, true), levels = dv.getUint32(12, true);
+      const yLen = dv.getUint32(16, true), uvLen = dv.getUint32(20, true);
+      const uvW = dv.getUint32(24, true);
+      const uvH = dv.getUint32(28, true);
+      if (32 + yLen + uvLen !== buf.byteLength) return null;
+      stats.hits++;
+      return {
+        w, h, levels, uvW, uvH,
+        yBytes: new Uint8Array(buf, 32, yLen),
+        uvBytes: new Uint8Array(buf, 32 + yLen, uvLen),
+      };
+    } catch (_) {
+      stats.misses++;
+      return null;
+    }
+  }
+
+  function put(key, w, h, levels, uvW, uvH, yBytes, uvBytes) {
+    if (!dirP || pendingWrites >= MAX_PENDING_WRITES) return;
+    pendingWrites++;
+    (async () => {
+      try {
+        const dir = await dirP;
+        if (!dir) return;
+        const total = 32 + yBytes.byteLength + uvBytes.byteLength;
+        const out = new Uint8Array(total);
+        const dv = new DataView(out.buffer);
+        dv.setUint32(0, MAGIC, true);
+        dv.setUint32(4, w, true);
+        dv.setUint32(8, h, true);
+        dv.setUint32(12, levels, true);
+        dv.setUint32(16, yBytes.byteLength, true);
+        dv.setUint32(20, uvBytes.byteLength, true);
+        dv.setUint32(24, uvW, true);
+        dv.setUint32(28, uvH, true);
+        out.set(yBytes, 32);
+        out.set(uvBytes, 32 + yBytes.byteLength);
+        const fh = await dir.getFileHandle(safeName(key), { create: true });
+        const wr = await fh.createWritable();
+        await wr.write(out);
+        await wr.close();
+        stats.writes++;
+      } catch (_) {
+        /* 書き込み失敗は無視して次回の通常展開に任せる */
+      } finally {
+        pendingWrites--;
+      }
+    })();
+  }
+
+  return { get, put, stats: () => ({ ...stats }) };
+}
+
+if (typeof module !== 'undefined') module.exports = { makeOpfsBcCache };

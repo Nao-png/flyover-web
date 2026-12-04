@@ -949,9 +949,18 @@ ${CLIPD ? '' : `// 4 分の 1 の切り出し（FLY_WGSL の clipped と同じ�
     depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' } });
 })();
 // 影の地図の行列（カメラを原点にした位置から。x・y は -1〜1、深さは太陽に近いほど 0）を決める。fly: 描くタイル
-function sunShadowFit(fly, nf) {
+function sunShadowFit(fly, nf, fast = false) {
+  if (!SHADOWS || !nf) { sunShadow.m = null; return; }
+  // 操作中（fast）はカメラが大きく動くまで前回の 4096x4096 シャドウマップを再利用し、静止時に高精度更新する
+  if (fast && sunShadow._lastM && sunShadow._lastSun === atmoSun[0] + ',' + atmoSun[1] && sunShadow._lastCam) {
+    const dx = cam.pos[0] - sunShadow._lastCam[0], dy = cam.pos[1] - sunShadow._lastCam[1], dz = cam.pos[2] - sunShadow._lastCam[2];
+    if (dx * dx + dy * dy + dz * dz < (sunShadow._lastR * 0.2) ** 2) {
+      sunShadow.m = sunShadow._lastM;
+      sunShadow.texel = sunShadow._lastTexel;
+      return;
+    }
+  }
   sunShadow.m = null;
-  if (!SHADOWS || !nf) return;
   const { east, north, up } = enu(cam.pos);
   const [az, el] = atmoSun.map(d => d * RAD);
   const s = norm(add(add(mul(east, Math.sin(az) * Math.cos(el)), mul(north, Math.cos(az) * Math.cos(el))), mul(up, Math.sin(el))));
@@ -978,6 +987,9 @@ function sunShadowFit(fly, nf) {
   for (let c = 0; c < 3; c++) { m[c * 4] = lx[c] / R; m[c * 4 + 1] = ly[c] / R; m[c * 4 + 2] = -s[c] / zr; }
   m[12] = ox / R; m[13] = oy / R; m[14] = (zmax + 0.5) / zr; m[15] = 1;
   sunShadow.m = m; sunShadow.texel = texel;
+  sunShadow._lastM = m; sunShadow._lastTexel = texel; sunShadow._lastR = R;
+  sunShadow._lastSun = atmoSun[0] + ',' + atmoSun[1];
+  sunShadow._lastCam = cam.pos.slice();
 }
 // 影の地図を描く（行列と描くタイルが前と同じなら描かない）。n: 地面のタイルの数（一様な値の並びで建物はその後ろ）
 function sunShadowDraw(enc, fly, n, nf, ts) {
@@ -1218,18 +1230,53 @@ fn bc4(v: ptr<function, array<u32, 16>>) -> vec2u {
 const bcPipe = BC ? await device.createComputePipelineAsync({ layout: 'auto',
   compute: { module: device.createShaderModule({ code: BC_WGSL }), entryPoint: 'main' } }) : null;
 const align = (n, a) => Math.ceil(n / a) * a;
-function bcTexture(src, chans) {
-  const w = src.width, h = src.height, levels = src.mipLevelCount, fmt = chans === 1 ? 'bc4-r-unorm' : 'bc5-rg-unorm';
-  const blockBytes = 8 * chans;
-  const lv = [];
+const opfsCache = BC && params.get('opfs') !== '0' && typeof makeOpfsBcCache === 'function' ? makeOpfsBcCache(true) : null;
+const bcBufPool = [], bcUbufPool = [];
+function takeBcBuf(size) {
+  let idx = -1;
+  for (let i = 0; i < bcBufPool.length; i++) if (bcBufPool[i].size >= size && (idx < 0 || bcBufPool[i].size < bcBufPool[idx].size)) idx = i;
+  if (idx >= 0) return bcBufPool.splice(idx, 1)[0];
+  return device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+}
+function releaseBcBuf(b) { if (bcBufPool.length < 6) bcBufPool.push(b); else b.destroy(); }
+function takeBcUbuf(size) {
+  let idx = bcUbufPool.findIndex(b => b.size >= size);
+  if (idx >= 0) return bcUbufPool.splice(idx, 1)[0];
+  return device.createBuffer({ size, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+}
+function releaseBcUbuf(b) { if (bcUbufPool.length < 6) bcUbufPool.push(b); else b.destroy(); }
+
+function bcLayoutOf(w, h, levels, chans) {
+  const blockBytes = 8 * chans, lv = [];
   let size = 0;
   for (let l = 0; l < levels; l++) {
     const bx = Math.ceil(Math.max(1, w >> l) / 4), by = Math.ceil(Math.max(1, h >> l) / 4), row = align(bx * blockBytes, 256);
     lv.push({ bx, by, row, offset: size });
     size += align(row * by, 256);
   }
-  const buf = device.createBuffer({ size, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-  const ubuf = device.createBuffer({ size: 256 * levels, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+  return { lv, size };
+}
+
+function bcTextureFromBytes(w, h, levels, chans, bytes, acc) {
+  const fmt = chans === 1 ? 'bc4-r-unorm' : 'bc5-rg-unorm';
+  const { lv } = bcLayoutOf(w, h, levels, chans);
+  const tex = device.createTexture({ size: [w, h], format: fmt, mipLevelCount: levels,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
+  tex.bytes = Math.round(w * h * BYTES[fmt] * 4 / 3); tex.acc = acc;
+  if (tex.acc) mem[tex.acc] += tex.bytes;
+  for (let l = 0; l < levels; l++) {
+    const v = lv[l];
+    device.queue.writeTexture({ texture: tex, mipLevel: l }, bytes.subarray(v.offset, v.offset + v.row * v.by),
+      { bytesPerRow: v.row, rowsPerImage: v.by }, [v.bx * 4, v.by * 4]);
+  }
+  return tex;
+}
+
+function bcTexture(src, chans, readback = null) {
+  const w = src.width, h = src.height, levels = src.mipLevelCount, fmt = chans === 1 ? 'bc4-r-unorm' : 'bc5-rg-unorm';
+  const { lv, size } = bcLayoutOf(w, h, levels, chans);
+  const buf = takeBcBuf(size);
+  const ubuf = takeBcUbuf(256 * levels);
   const u = new Uint32Array(64 * levels);
   lv.forEach((v, l) => u.set([v.bx, v.by, v.row / 4, chans], l * 64));
   device.queue.writeBuffer(ubuf, 0, u);
@@ -1250,15 +1297,34 @@ function bcTexture(src, chans) {
   pass.end();
   lv.forEach((v, l) => enc.copyBufferToTexture({ buffer: buf, offset: v.offset, bytesPerRow: v.row, rowsPerImage: v.by },
     { texture: tex, mipLevel: l }, [v.bx * 4, v.by * 4]));
-  afterUpload(() => { buf.destroy(); ubuf.destroy(); });
+  if (readback) {
+    const rb = device.createBuffer({ size, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+    enc.copyBufferToBuffer(buf, 0, rb, 0, size);
+    readback.buf = rb; readback.size = size; readback.w = w; readback.h = h; readback.levels = levels;
+  }
+  afterUpload(() => { releaseBcBuf(buf); releaseBcUbuf(ubuf); });
   dropTexture(src);
   upDone();
   return tex;
 }
-// Y と UV を圧縮したものに取りかえる（できないときはそのまま）
-function bcYuv(t) {
+// Y と UV を圧縮したものに取りかえる（できないときはそのまま）。opfsKey があれば圧縮結果を OPFS へ保存する
+function bcYuv(t, opfsKey = null) {
   if (!BC || t.y.width % 4 || t.y.height % 4 || t.uv.width % 4 || t.uv.height % 4) return t;
-  return { y: bcTexture(t.y, 1), uv: bcTexture(t.uv, 2) };
+  const rbY = opfsKey && opfsCache ? {} : null;
+  const rbUV = opfsKey && opfsCache ? {} : null;
+  const out = { y: bcTexture(t.y, 1, rbY), uv: bcTexture(t.uv, 2, rbUV) };
+  if (rbY && rbY.buf && rbUV && rbUV.buf) {
+    afterUpload(() => {
+      Promise.all([rbY.buf.mapAsync(GPUMapMode.READ), rbUV.buf.mapAsync(GPUMapMode.READ)]).then(() => {
+        const yBytes = new Uint8Array(rbY.buf.getMappedRange(0, rbY.size)).slice();
+        const uvBytes = new Uint8Array(rbUV.buf.getMappedRange(0, rbUV.size)).slice();
+        rbY.buf.unmap(); rbY.buf.destroy();
+        rbUV.buf.unmap(); rbUV.buf.destroy();
+        opfsCache.put(opfsKey, rbY.w, rbY.h, rbY.levels, rbUV.w, rbUV.h, yBytes, uvBytes);
+      }, () => { rbY.buf.destroy(); rbUV.buf.destroy(); });
+    });
+  }
+  return out;
 }
 // 写真（ImageBitmap か decodeImage の RGBA）を GPU の中で明るさ（Y、r8）と縦横半分の色（UV、rg8）のテクスチャに（今の
 // ビューアの gpuPlanes と同じ。UV は RGB の 2 x 2 画素の真ん中を線形補間で引いて平均する）。decodeImage が Y と UV で
@@ -1979,7 +2045,15 @@ async function flyLoad(t) {
     // 画像: HEVC は展開する（展開できなければ、以後は JPEG で受け取る）。ほかは JPEG・PNG のまま
     const hv = g.materials.map(m => m.extras && m.extras.hevc).filter(Boolean).sort((a, b) => a.slab - b.slab);
     if (hv.length) {
-      try {
+      let cachedSlabs = null;
+      if (opfsCache && season === undefined) {
+        const keys = hv.map(h => `${t.key}_s${h.slab}_${h.data}`);
+        const got = await Promise.all(keys.map(k => opfsCache.get(k)));
+        if (got.every(Boolean)) cachedSlabs = got;
+      }
+      if (cachedSlabs) {
+        frames = cachedSlabs.map(c => ({ opfsBC: c }));
+      } else try {
         frames = await hevcDecode(t, hv.map(h => ({ config: view(h.config).slice(), data: view(h.data).slice() })));
       } catch (e) {
         if (e.name !== 'AbortError' && RAW) throw e;       // そのまま読むときは JPEG にできない
@@ -2090,8 +2164,21 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs }) {
   gbuf.unmap();
   const at = a => { const ac = g.accessors[a]; return { offset: offs.get(ac.bufferView) + (ac.byteOffset || 0), count: ac.count, ac }; };
   const texs = [];
-  const hevcTex = frames.map(f => {
-    const tx = f.ready ? f : f.bitmap ? yuvTextures(f.bitmap, 'fly') : planeTextures(f, 'fly');
+  const hvSlabs = g.materials.map(m => m.extras && m.extras.hevc).filter(Boolean).sort((a, b) => a.slab - b.slab);
+  const hevcTex = frames.map((f, idx) => {
+    let tx;
+    if (f.opfsBC) {
+      const c = f.opfsBC;
+      tx = { y: bcTextureFromBytes(c.w, c.h, c.levels, 1, c.yBytes, 'fly'),
+             uv: bcTextureFromBytes(c.uvW, c.uvH, c.levels, 2, c.uvBytes, 'fly') };
+    } else if (f.ready) {
+      tx = f;
+    } else {
+      const rawTx = f.bitmap ? yuvTextures(f.bitmap, 'fly') : planeTextures(f, 'fly');
+      const h = hvSlabs[idx];
+      tx = (opfsCache && h && season === undefined && rawTx.y && rawTx.y.format === 'r8unorm')
+        ? bcYuv(rawTx, `${t.key}_s${h.slab}_${h.data}`) : rawTx;
+    }
     texs.push(tx.y, tx.uv);
     return tx;
   });
@@ -2253,7 +2340,8 @@ function flyUploads() {
   }
   if (!uploads.length) return;
   uploads.sort((a, b) => ((a.t.wanted === fframe ? 0 : 1e9) + a.t.pri) - ((b.t.wanted === fframe ? 0 : 1e9) + b.t.pri));
-  for (const u of uploads.splice(0, UPLOADS_PER_FRAME)) upload(u);
+  const lim = cpuMs > 14 ? 1 : UPLOADS_PER_FRAME;
+  for (const u of uploads.splice(0, lim)) upload(u);
   selStale = true;
   if (uploads.length) dirty = true;
 }
@@ -2291,7 +2379,8 @@ function mustSelect(W, H, cssH, now) {
   // 向きの変わり（見る向き + 傾き）と、動いた距離を地面までの距離で割ったもの（近くのものが見える向きの変わり）
   return angle(sel.dir, cam.dir) + angle(sel.up, cam.up) + len(sub(cam.pos, sel.pos)) / Math.min(d, sel.dist) > sel.margin;
 }
-function prepare(W, H, cssH, force = false) {
+let lastUniSel = null, lastUniCam = null, lastUniVp = null;
+function prepare(W, H, cssH, force = false, fast = false) {
   const { vp, near } = viewProj(W, H);
   const t0 = performance.now();
   if (force || mustSelect(W, H, cssH, t0)) {
@@ -2318,47 +2407,75 @@ function prepare(W, H, cssH, force = false) {
   upMs = performance.now() - t2;
   const { list, fly } = sel;
   const n = Math.min(list.length, MAX_DRAW), nf = Math.min(fly.length, MAX_DRAW - n);
-  const putMvp = (i, o) => {
-    const b = i * U_STRIDE / 4, m = uniformData.subarray(b, b + 16);
-    for (let c = 0; c < 3; c++) for (let r = 0; r < 4; r++) m[c * 4 + r] = vp[c * 4 + r];
-    for (let r = 0; r < 4; r++) m[12 + r] = vp[r] * o[0] + vp[4 + r] * o[1] + vp[8 + r] * o[2] + vp[12 + r];
-    return b;
-  };
-  for (let i = 0; i < n; i++) { const o = sub(list[i].t.meshCenter, cam.pos), b = putMvp(i, o); uniformData.set(o, b + 16); uniformData.set(list[i].rect, b + 20); }
-  for (let j = 0; j < nf; j++) {
-    const { t, mask } = fly[j], md = t.model, o = sub(md.center, cam.pos), b = putMvp(n + j, o);
-    uniformData.set([md.step, mask, t.width, md.roads ? 1 : 0, ...t.east, 0, ...t.north, 0, ...md.off, md.ground.low, ...o, md.sea, ...t.sun0, ...md.ground.grid], b + 16);
+  let uniSame = lastUniSel === sel && lastUniCam && lastUniVp &&
+    lastUniCam[0] === cam.pos[0] && lastUniCam[1] === cam.pos[1] && lastUniCam[2] === cam.pos[2];
+  if (uniSame) for (let i = 0; i < 16; i++) if (lastUniVp[i] !== vp[i]) { uniSame = false; break; }
+  if (!uniSame && (n + nf)) {
+    const cx = cam.pos[0], cy = cam.pos[1], cz = cam.pos[2];
+    const putMvp = (i, ox, oy, oz) => {
+      const b = i * U_STRIDE / 4;
+      for (let c = 0; c < 12; c++) uniformData[b + c] = vp[c];
+      uniformData[b + 12] = vp[0] * ox + vp[4] * oy + vp[8] * oz + vp[12];
+      uniformData[b + 13] = vp[1] * ox + vp[5] * oy + vp[9] * oz + vp[13];
+      uniformData[b + 14] = vp[2] * ox + vp[6] * oy + vp[10] * oz + vp[14];
+      uniformData[b + 15] = vp[3] * ox + vp[7] * oy + vp[11] * oz + vp[15];
+      return b;
+    };
+    for (let i = 0; i < n; i++) {
+      const mc = list[i].t.meshCenter, ox = mc[0] - cx, oy = mc[1] - cy, oz = mc[2] - cz;
+      const b = putMvp(i, ox, oy, oz), rc = list[i].rect;
+      uniformData[b + 16] = ox; uniformData[b + 17] = oy; uniformData[b + 18] = oz;
+      uniformData[b + 20] = rc[0]; uniformData[b + 21] = rc[1]; uniformData[b + 22] = rc[2]; uniformData[b + 23] = rc[3];
+    }
+    for (let j = 0; j < nf; j++) {
+      const { t, mask } = fly[j], md = t.model, mc = md.center;
+      const ox = mc[0] - cx, oy = mc[1] - cy, oz = mc[2] - cz;
+      const b = putMvp(n + j, ox, oy, oz);
+      const ea = t.east, no = t.north, of = md.off, s0 = t.sun0, gg = md.ground.grid;
+      uniformData[b + 16] = md.step; uniformData[b + 17] = mask; uniformData[b + 18] = t.width; uniformData[b + 19] = md.roads ? 1 : 0;
+      uniformData[b + 20] = ea[0]; uniformData[b + 21] = ea[1]; uniformData[b + 22] = ea[2]; uniformData[b + 23] = 0;
+      uniformData[b + 24] = no[0]; uniformData[b + 25] = no[1]; uniformData[b + 26] = no[2]; uniformData[b + 27] = 0;
+      uniformData[b + 28] = of[0]; uniformData[b + 29] = of[1]; uniformData[b + 30] = of[2]; uniformData[b + 31] = md.ground.low;
+      uniformData[b + 32] = ox; uniformData[b + 33] = oy; uniformData[b + 34] = oz; uniformData[b + 35] = md.sea;
+      uniformData[b + 36] = s0[0]; uniformData[b + 37] = s0[1]; uniformData[b + 38] = s0[2]; uniformData[b + 39] = s0[3];
+      for (let g = 0; g < 16; g++) uniformData[b + 40 + g] = gg[g];
+    }
+    device.queue.writeBuffer(uniformBuffer, 0, uniformData, 0, (n + nf) * U_STRIDE / 4);
+    lastUniSel = sel;
+    if (!lastUniCam) lastUniCam = new Float64Array(3);
+    lastUniCam[0] = cx; lastUniCam[1] = cy; lastUniCam[2] = cz;
+    if (!lastUniVp) lastUniVp = new Float64Array(16);
+    lastUniVp.set(vp);
   }
-  if (n + nf) device.queue.writeBuffer(uniformBuffer, 0, uniformData, 0, (n + nf) * U_STRIDE / 4);
-  sunShadowFit(fly, nf);
+  sunShadowFit(fly, nf, fast);
   // pass に描く。pipes: パイプラインの組、group: 画面ごとの値、sky: 空、opaque: 地面と建物、splats: 木（重みつきでためる）
-  const encode = (pass, pipes, group, { sky = true, opaque = true, splats = false } = {}) => {
-    pass.setBindGroup(0, emptyGroup);
-    pass.setBindGroup(1, group);
-    pass.setStencilReference(1);
+  const recordGeom = (p, pipes, group, opaque, splats) => {
+    p.setBindGroup(0, emptyGroup);
+    p.setBindGroup(1, group);
+    if (p.setStencilReference) p.setStencilReference(1);
     // 建物の深さだけを先に（ZPRE）。地面もこの深さで隠れる所は描かない
     if (opaque && pipes.depthOnly) {
-      pass.setPipeline(pipes.depthOnly);
+      p.setPipeline(pipes.depthOnly);
       for (let j = 0; j < nf; j++) {
         const md = fly[j].t.model;
         for (const p of md.prims) {
           if (p.splat) continue;
-          pass.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
-          pass.setVertexBuffer(0, md.buf, p.pos.offset);
-          pass.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
-          for (const part of quadParts(fly[j].mask)) pass.drawIndexed(p.ix.count, 1, 0, 0, part);
+          p.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
+          p.setVertexBuffer(0, md.buf, p.pos.offset);
+          p.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
+          for (const part of quadParts(fly[j].mask)) p.drawIndexed(p.ix.count, 1, 0, 0, part);
         }
       }
     }
     for (const fb of opaque ? [false, true] : []) {
-      pass.setPipeline(fb ? pipes.groundFb : pipes.ground);
+      p.setPipeline(fb ? pipes.groundFb : pipes.ground);
       for (let i = 0; i < n; i++) {
         const e = list[i];
         if (e.fallback !== fb) continue;
-        pass.setBindGroup(0, e.t.bind, [i * U_STRIDE]);
-        pass.setVertexBuffer(0, e.t.vbuf);
-        if (e.t.cap) { pass.setIndexBuffer(e.t.ibuf, 'uint16'); pass.drawIndexed(e.t.count); }
-        else { pass.setIndexBuffer(indexBuffer, 'uint16'); pass.drawIndexed(indices.length); }
+        p.setBindGroup(0, e.t.bind, [i * U_STRIDE]);
+        p.setVertexBuffer(0, e.t.vbuf);
+        if (e.t.cap) { p.setIndexBuffer(e.t.ibuf, 'uint16'); p.drawIndexed(e.t.count); }
+        else { p.setIndexBuffer(indexBuffer, 'uint16'); p.drawIndexed(indices.length); }
       }
     }
     for (const splat of [...(opaque ? [false] : []), ...(splats ? [true] : [])]) {
@@ -2366,23 +2483,46 @@ function prepare(W, H, cssH, force = false) {
         const md = fly[j].t.model;
         for (const p of md.prims) {
           if (p.splat !== splat) continue;
-          pass.setPipeline(splat ? pipes.splat : p.yuv ? (p.uvFloat ? pipes.yuvF32 : pipes.yuvU16) : p.uvFloat ? pipes.meshF32 : pipes.meshU16);
-          pass.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
-          pass.setVertexBuffer(0, md.buf, p.pos.offset);
+          p.setPipeline(splat ? pipes.splat : p.yuv ? (p.uvFloat ? pipes.yuvF32 : pipes.yuvU16) : p.uvFloat ? pipes.meshF32 : pipes.meshU16);
+          p.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
+          p.setVertexBuffer(0, md.buf, p.pos.offset);
           if (splat) {
-            pass.setVertexBuffer(1, md.buf, p.col.offset);
-            pass.setVertexBuffer(2, md.buf, p.uv.offset);
-            pass.draw(p.count);
+            p.setVertexBuffer(1, md.buf, p.col.offset);
+            p.setVertexBuffer(2, md.buf, p.uv.offset);
+            p.draw(p.count);
           } else {
-            pass.setVertexBuffer(1, md.buf, p.uv.offset);
-            pass.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
-            for (const part of quadParts(fly[j].mask)) pass.drawIndexed(p.ix.count, 1, 0, 0, part);
+            p.setVertexBuffer(1, md.buf, p.uv.offset);
+            p.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
+            for (const part of quadParts(fly[j].mask)) p.drawIndexed(p.ix.count, 1, 0, 0, part);
           }
         }
       }
     }
     // 空: 地面と建物のあと、何も描かれていない所だけ
-    if (sky) { pass.setBindGroup(0, skyGroup); pass.setPipeline(pipes.sky); pass.draw(3); }
+  };
+  const encode = (pass, pipes, group, { sky = true, opaque = true, splats = false } = {}) => {
+    // 同じタイル集合（sel）とパイプライン組の間は GPURenderBundle を使って CPU 描画コマンド発行を 1 コールに圧縮
+    const canBundle = typeof device.createRenderBundleEncoder === 'function' && (group === groupMain);
+    if (canBundle) {
+      sel._bundles = sel._bundles || new Map();
+      const bkey = (pipes === pipesMain ? 'M' : '1') + (opaque ? 'O' : '') + (splats ? 'S' : '');
+      let bundle = sel._bundles.get(bkey);
+      if (!bundle) {
+        const isMs = pipes === pipesMain && SAMPLES > 1;
+        const desc = splats && !opaque
+          ? { colorFormats: ['rgba16float', 'r16float'], depthStencilFormat: DEPTH, depthReadOnly: true, stencilReadOnly: true, sampleCount: isMs ? SAMPLES : 1 }
+          : { colorFormats: [SCENE_FMT], depthStencilFormat: DEPTH, sampleCount: isMs ? SAMPLES : 1 };
+        const enc = device.createRenderBundleEncoder(desc);
+        recordGeom(enc, pipes, group, opaque, splats);
+        bundle = enc.finish();
+        sel._bundles.set(bkey, bundle);
+      }
+      if (pass.setStencilReference) pass.setStencilReference(1);
+      pass.executeBundles([bundle]);
+    } else {
+      recordGeom(pass, pipes, group, opaque, splats);
+    }
+    if (sky) { pass.setBindGroup(0, skyGroup); pass.setBindGroup(1, group); pass.setPipeline(pipes.sky); pass.draw(3); }
   };
   return { vp, near, n, nf, encode, shadow: (enc, ts) => sunShadowDraw(enc, fly, n, nf, ts) };
 }
@@ -2695,12 +2835,12 @@ function render() {
   resize();
   // 雲のノイズ: 雲を出すとき、できるまで毎コマ少しずつ作る
   if (CN && cloudsOn && !cloudReady) cloudGenTick();
-  const frame = prepare(W, H, canvas.clientHeight);
-  updateCityGlow();
-  device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
   const now = performance.now(), key = cam.pos.join() + cam.dir.join() + cam.up.join();
   if (key !== lastCam) { lastCam = key; movedAt = now; }
   const fast = SAMPLES > 1 && now - movedAt < STILL_MS;
+  const frame = prepare(W, H, canvas.clientHeight, false, fast);
+  updateCityGlow();
+  device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
   const waves = SAMPLES > 1 && !fast && waveAnim();     // 波だけが動いている（animTex に 1 倍で描く）
   drawMode = fast ? 'move' : waves ? 'waves' : 'still';
   if (fast) { clearTimeout(stillTimer); stillTimer = setTimeout(() => { dirty = true; }, STILL_MS + 10); }
@@ -2868,7 +3008,7 @@ Object.assign(GE, {
   atmosphere: ATMOSPHERE, mode2D: false,
   pending: () => active + flyActive + uploads.length + groundUploads.length, shooting: () => !!shooting,
   stats: () => ({ gpuMs, cpuMs, drawMode, atmo: atmoInfo, clouds: cloudInfo, season: { ...seasonStat }, hevcDecode: { ...hevcStat }, ...stats, groundTiles: loadedCount, flyModels, flyActive, uploads: uploads.length, groundUploads: groundUploads.length, upSubmits, active,
-    memMB: { ground: mem.ground / 1048576, fly: mem.fly / 1048576 }, hevc, bc: BC }),
+    memMB: { ground: mem.ground / 1048576, fly: mem.fly / 1048576 }, hevc, bc: BC, opfs: opfsCache ? opfsCache.stats() : null }),
 });
 // 夜景では車の光を動かすので、止まっていても 0.1 秒ごとに描き直す（?traffic=0 で止める）
 if (NIGHT && TRAFFIC) setInterval(() => { dirty = true; }, 100);
