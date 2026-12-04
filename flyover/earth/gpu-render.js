@@ -2449,33 +2449,33 @@ function prepare(W, H, cssH, force = false, fast = false) {
   }
   sunShadowFit(fly, nf, fast);
   // pass に描く。pipes: パイプラインの組、group: 画面ごとの値、sky: 空、opaque: 地面と建物、splats: 木（重みつきでためる）
-  const recordGeom = (p, pipes, group, opaque, splats) => {
-    p.setBindGroup(0, emptyGroup);
-    p.setBindGroup(1, group);
-    if (p.setStencilReference) p.setStencilReference(1);
+  const recordGeom = (pass, pipes, group, opaque, splats) => {
+    pass.setBindGroup(0, emptyGroup);
+    pass.setBindGroup(1, group);
+    if (pass.setStencilReference) pass.setStencilReference(1);
     // 建物の深さだけを先に（ZPRE）。地面もこの深さで隠れる所は描かない
     if (opaque && pipes.depthOnly) {
-      p.setPipeline(pipes.depthOnly);
+      pass.setPipeline(pipes.depthOnly);
       for (let j = 0; j < nf; j++) {
         const md = fly[j].t.model;
         for (const p of md.prims) {
           if (p.splat) continue;
-          p.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
-          p.setVertexBuffer(0, md.buf, p.pos.offset);
-          p.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
-          for (const part of quadParts(fly[j].mask)) p.drawIndexed(p.ix.count, 1, 0, 0, part);
+          pass.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
+          pass.setVertexBuffer(0, md.buf, p.pos.offset);
+          pass.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
+          for (const part of quadParts(fly[j].mask)) pass.drawIndexed(p.ix.count, 1, 0, 0, part);
         }
       }
     }
     for (const fb of opaque ? [false, true] : []) {
-      p.setPipeline(fb ? pipes.groundFb : pipes.ground);
+      pass.setPipeline(fb ? pipes.groundFb : pipes.ground);
       for (let i = 0; i < n; i++) {
         const e = list[i];
         if (e.fallback !== fb) continue;
-        p.setBindGroup(0, e.t.bind, [i * U_STRIDE]);
-        p.setVertexBuffer(0, e.t.vbuf);
-        if (e.t.cap) { p.setIndexBuffer(e.t.ibuf, 'uint16'); p.drawIndexed(e.t.count); }
-        else { p.setIndexBuffer(indexBuffer, 'uint16'); p.drawIndexed(indices.length); }
+        pass.setBindGroup(0, e.t.bind, [i * U_STRIDE]);
+        pass.setVertexBuffer(0, e.t.vbuf);
+        if (e.t.cap) { pass.setIndexBuffer(e.t.ibuf, 'uint16'); pass.drawIndexed(e.t.count); }
+        else { pass.setIndexBuffer(indexBuffer, 'uint16'); pass.drawIndexed(indices.length); }
       }
     }
     for (const splat of [...(opaque ? [false] : []), ...(splats ? [true] : [])]) {
@@ -2483,17 +2483,17 @@ function prepare(W, H, cssH, force = false, fast = false) {
         const md = fly[j].t.model;
         for (const p of md.prims) {
           if (p.splat !== splat) continue;
-          p.setPipeline(splat ? pipes.splat : p.yuv ? (p.uvFloat ? pipes.yuvF32 : pipes.yuvU16) : p.uvFloat ? pipes.meshF32 : pipes.meshU16);
-          p.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
-          p.setVertexBuffer(0, md.buf, p.pos.offset);
+          pass.setPipeline(splat ? pipes.splat : p.yuv ? (p.uvFloat ? pipes.yuvF32 : pipes.yuvU16) : p.uvFloat ? pipes.meshF32 : pipes.meshU16);
+          pass.setBindGroup(0, p.bind, [(n + j) * U_STRIDE]);
+          pass.setVertexBuffer(0, md.buf, p.pos.offset);
           if (splat) {
-            p.setVertexBuffer(1, md.buf, p.col.offset);
-            p.setVertexBuffer(2, md.buf, p.uv.offset);
-            p.draw(p.count);
+            pass.setVertexBuffer(1, md.buf, p.col.offset);
+            pass.setVertexBuffer(2, md.buf, p.uv.offset);
+            pass.draw(p.count);
           } else {
-            p.setVertexBuffer(1, md.buf, p.uv.offset);
-            p.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
-            for (const part of quadParts(fly[j].mask)) p.drawIndexed(p.ix.count, 1, 0, 0, part);
+            pass.setVertexBuffer(1, md.buf, p.uv.offset);
+            pass.setIndexBuffer(md.buf, p.ix32 ? 'uint32' : 'uint16', p.ix.offset);
+            for (const part of quadParts(fly[j].mask)) pass.drawIndexed(p.ix.count, 1, 0, 0, part);
           }
         }
       }
