@@ -732,7 +732,7 @@ const clGen = CN ? (() => {
     { binding: 4, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } }] });
   const module = device.createShaderModule({ code: CLOUD.genCS });
   const pl = device.createPipelineLayout({ bindGroupLayouts: [layout] });
-  const pipe = entryPoint => device.createComputePipeline({ layout: pl, compute: { module, entryPoint } });
+  const pipe = entryPoint => device.createComputePipelineAsync({ layout: pl, compute: { module, entryPoint } });
   const uni = [...Array(8)].map((_, k) => {
     const b = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
     device.queue.writeBuffer(b, 0, new Uint32Array([k * 16, 0, 0, 0]));
@@ -742,7 +742,9 @@ const clGen = CN ? (() => {
     { binding: 0, resource: clShapeTex.createView() }, { binding: 1, resource: clDetailTex.createView() },
     { binding: 2, resource: clWeatherTex.createView({ baseMipLevel: 0, mipLevelCount: 1 }) },
     { binding: 3, resource: clTurbTex.createView() }, { binding: 4, resource: { buffer: b } }] }));
-  return { shape: pipe('genShape'), detail: pipe('genDetail'), weather: pipe('genWeather'), turb: pipe('genTurb'), groups };
+  // パイプライン（shape・detail・weather・turb）は、ほかのパイプラインを作ったあとに裏で作る（下の「雲のパイプラインを裏で作る」）
+  return { make: () => Promise.all(['genShape', 'genDetail', 'genWeather', 'genTurb'].map(pipe))
+    .then(([shape, detail, weather, turb]) => ({ shape, detail, weather, turb })), groups };
 })() : null;
 function cloudGenTick() {
   if (!clGenStep) clGenT0 = performance.now();
@@ -771,11 +773,15 @@ function cloudGenTick() {
 const cloudPassLayout = device.createBindGroupLayout({ entries: [...noiseEntries(GPUShaderStage.FRAGMENT),
   { binding: 16, visibility: GPUShaderStage.FRAGMENT, texture: {} },
   { binding: 17, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] });
-const cloudPipe = CN ? device.createRenderPipeline({
+// 雲のパイプラインは作るのに 3 秒ほどかかり、起動のときに作ると建物などのパイプラインがその間待たされて、Flyover の
+// タイルを読み始めるのが遅れる。そこで、ほかのパイプラインを作ったあとに裏で作り（下の「雲のパイプラインを裏で作る」）、できるまでは雲の
+// ノイズも作らず、雲も描かない（cloudPipesReady）
+let cloudPipe = null, overPipes = null, cloudCompPipe = null, shadowPipe = null, cloudPipesReady = false;
+const cloudPipeDesc = CN ? {
   layout: device.createPipelineLayout({ bindGroupLayouts: [cloudPassLayout, frameLayout] }),
   vertex: { module: globeModule, entryPoint: 'vsSky' },
   fragment: { module: globeModule, entryPoint: 'fsCloud', targets: [{ format: 'rgba16float' }] },
-  primitive: { topology: 'triangle-list' } }) : null;
+  primitive: { topology: 'triangle-list' } } : null;
 // 地面や建物の手前の雲（over）と、それをできあがった画面に重ねるパス
 const cloudCompLayout = device.createBindGroupLayout({ entries: [
   { binding: 20, visibility: GPUShaderStage.FRAGMENT, texture: {} },
@@ -784,17 +790,17 @@ const overLayouts = [true, false].map(ms => device.createBindGroupLayout({ entri
   { binding: 16, visibility: GPUShaderStage.FRAGMENT, texture: {} },
   { binding: 17, visibility: GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } },
   { binding: ms ? 18 : 19, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: 'depth', multisampled: ms } }] }));
-const overPipes = CN ? [true, false].map((ms, k) => device.createRenderPipeline({
+const overPipeDescs = CN ? [true, false].map((ms, k) => ({
   layout: device.createPipelineLayout({ bindGroupLayouts: [overLayouts[k], frameLayout] }),
   vertex: { module: globeModule, entryPoint: 'vsSky' },
   fragment: { module: globeModule, entryPoint: ms ? 'fsCloudOverMS' : 'fsCloudOver1', targets: [{ format: 'rgba16float' }] },
   primitive: { topology: 'triangle-list' } })) : null;
-const cloudCompPipe = CN ? device.createRenderPipeline({
+const cloudCompPipeDesc = CN ? {
   layout: device.createPipelineLayout({ bindGroupLayouts: [cloudCompLayout, frameLayout] }),
   vertex: { module: globeModule, entryPoint: 'vsSky' },
   fragment: { module: globeModule, entryPoint: 'fsCloudComp', targets: [{ format: SCENE_FMT,
     blend: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } }] },
-  primitive: { topology: 'triangle-list' } }) : null;
+  primitive: { topology: 'triangle-list' } } : null;
 // 雲の画像（縦横 1/3）。空の分（sky）と、地面や建物の手前の分（over）。どちらも 2 枚を交互に使い（前のコマの画像を
 // 読んで、もう 1 枚に書く）、カメラが止まっている間はコマを重ねて平均する
 const CLOUD_DIV = 3;
@@ -1411,9 +1417,21 @@ const frameBind = buf => device.createBindGroup({ layout: frameLayout, entries: 
 const shadowLayout = device.createBindGroupLayout({ entries: [
   { binding: 0, visibility: CS, storageTexture: { access: 'write-only', format: 'rgba16float' } }, ...noiseEntries(CS)] });
 const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [{ binding: 0, resource: bsmTex.createView() }, ...noiseResources] });
-const shadowPipe = CN ? device.createComputePipeline({
+const shadowPipeDesc = CN ? {
   layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout, frameLayoutC] }),
-  compute: { module: device.createShaderModule({ code: ATMO_BASE_WGSL + CLOUD.shadowCS }), entryPoint: 'cloudShadowMain' } }) : null;
+  compute: { module: device.createShaderModule({ code: ATMO_BASE_WGSL + CLOUD.shadowCS }), entryPoint: 'cloudShadowMain' } } : null;
+// 雲のパイプラインを裏で作る（建物などのパイプラインは、ここまでにできている）
+if (CN) {
+  Promise.all([clGen.make(), device.createRenderPipelineAsync(cloudPipeDesc),
+    ...overPipeDescs.map(d => device.createRenderPipelineAsync(d)), device.createRenderPipelineAsync(cloudCompPipeDesc),
+    device.createComputePipelineAsync(shadowPipeDesc)])
+    .then(([gen, cp, over1, over2, comp, shadow]) => {
+      Object.assign(clGen, gen);
+      cloudPipe = cp; overPipes = [over1, over2]; cloudCompPipe = comp; shadowPipe = shadow;
+      cloudPipesReady = true; dirty = true;
+    })
+    .catch(e => console.warn('雲のパイプラインを作れないので、雲を出さない', e));
+}
 const lutFrameBind = () => device.createBindGroup({ layout: frameLayoutC, entries: frameEntries(frameMain) });
 const aerFrameBind = () => device.createBindGroup({ layout: frameLayoutA, entries: [...frameEntries(frameMain),
   { binding: 6, resource: bsmTex.createView() }] });
@@ -1829,6 +1847,9 @@ const FLY = { min: cfg.minZoom, max: cfg.maxZoom };
 const SHOW_PX = 175 / devicePixelRatio;
 const FLY_REFINE_PX = (Number(params.get('lodpx')) || 520) / devicePixelRatio;   // CSS px（?lodpx= で変えられる）
 const FLY_ACTIVE = 48, KEEP_MS = 5000, MAX_MODELS = 150, UPLOADS_PER_FRAME = 4;
+// カメラが止まっている間は、1 コマに UPLOADS_STILL まで載せる（コマが重くなっても目立たない。展開を同時にするようにしたら、
+// 載せるのを待つようになった）。?upstill= で変えられる（4 で前と同じ）
+const UPLOADS_STILL = Math.max(1, Math.round(Number(params.get('upstill')) || 16));
 // ?raw=1: Flyover のタイルを、サーバーで glb にせず、Apple から受け取ったまま（/api/r3d/、/api/c3m/）受け取って、
 // ブラウザの作業用のスレッド（c3m.js と r3d.js）で読み解く。--r3d のサーバーなら新しい Flyover（R3D。ないタイルと
 // 読めないタイルは古い Flyover）、そうでなければ古い Flyover（C3M）。?c3m=1 はいつも古い Flyover。画像は HEVC のまま
@@ -1880,9 +1901,10 @@ async function rawTile(t, signal) {
   }
   return null;
 }
-// 展開は 1 つずつ（同時にいくつも展開すると GPU の側が詰まり、画面が 100 ms 単位で止まる。読み込みも遅くなる）。
-// ?hevcw= で数を変えられる
-const HEVC_WORKERS = Number(params.get('hevcw')) || 1;
+// 展開は、カメラを動かしている間は 1 つずつ（同時にいくつも展開すると GPU の側が詰まり、画面が 100 ms 単位で止まる）。
+// 止まっている間は、画面が止まっても目立たないので HEVC_WORKERS 個（既定 3）で同時に展開し、細かいタイルを早く出す
+// （ページを開いたときに、近くの細かいタイルが揃うのが 0.5 秒ほど早くなる）。?hevcw= で数を変えられる（1 で前と同じ）
+const HEVC_WORKERS = Math.max(1, Math.round(Number(params.get('hevcw')) || 3));
 const hevcWorkers = hevc ? Array.from({ length: HEVC_WORKERS }, () => ({ worker: new Worker('hevc.js'), jobs: new Map() })) : [];
 const hevcPending = [];
 // コマをそのまま受け取るか（?hevcframe=0 で前と同じく RGB の画像で受け取る）
@@ -1918,7 +1940,10 @@ function hevcNext() {
     if (now - hevcPending[i].t.wantedAt > 4000) hevcPending.splice(i, 1)[0].reject(new DOMException('要らなくなった', 'AbortError'));
   }
   const rank = ({ t }) => (t.vis && t.wanted === fframe ? 0 : 1e9) + t.pri;
-  for (const w of hevcWorkers) {
+  // 動かしている間（止まって STILL_MS たっていない）は 1 つ目の展開器だけに頼む。止まったら、次に展開が終わったときか
+  // 次に頼まれたときに、ほかの展開器にも頼む
+  const still = now - movedAt >= STILL_MS;
+  for (const w of still ? hevcWorkers : hevcWorkers.slice(0, 1)) {
     while (w.jobs.size < HEVC_DEPTH && hevcPending.length) {
       let best = 0;
       for (let i = 1; i < hevcPending.length; i++) if (rank(hevcPending[i]) < rank(hevcPending[best])) best = i;
@@ -2326,7 +2351,7 @@ function selectFlyover(planes, cssH, aspect) {
   if (flyModels > out.length && !evictTimer) evictTimer = setTimeout(() => { evictTimer = 0; selStale = dirty = true; }, KEEP_MS + 50);
   return out;
 }
-// GPU に載せる（1 コマに UPLOADS_PER_FRAME まで。見えているもの・中央に近いものから）。しばらく要らなかったものは捨てる。
+// GPU に載せる（1 コマに UPLOADS_PER_FRAME、止まっている間は UPLOADS_STILL まで。見えているもの・中央に近いものから）。しばらく要らなかったものは捨てる。
 // 選び直さないコマでも、描くたびに進める
 function flyUploads() {
   const now = performance.now();
@@ -2340,7 +2365,8 @@ function flyUploads() {
   }
   if (!uploads.length) return;
   uploads.sort((a, b) => ((a.t.wanted === fframe ? 0 : 1e9) + a.t.pri) - ((b.t.wanted === fframe ? 0 : 1e9) + b.t.pri));
-  const lim = cpuMs > 14 ? 1 : UPLOADS_PER_FRAME;
+  // 1 コマが重いときは 1 枚だけ。止まっているときは多めに
+  const lim = cpuMs > 14 ? 1 : now - movedAt >= STILL_MS ? UPLOADS_STILL : UPLOADS_PER_FRAME;
   for (const u of uploads.splice(0, lim)) upload(u);
   selStale = true;
   if (uploads.length) dirty = true;
@@ -2622,7 +2648,7 @@ function drawScene(enc, frame, t, timestamps) {
   // かすみの表（fr は frameMain。画面の向きは同じなので、カーソルの下の点を探すときもこれを使う）。表はカメラ・
   // 太陽・色合い・雲（と雲の影の地図）だけで決まるので、それが前と同じなら計算しない（カメラを止めて波や夜景の車だけが
   // 動いている間は、毎コマ同じ表を計算し直していた）。計算したら、GPU の時間の測り始めはこのパスで
-  const ak = frame.vp.join() + cam.pos.join() + atmoReady + look + (cloudPipe && cloudsOn && cloudReady) + shadowKey;
+  const ak = frame.vp.join() + cam.pos.join() + atmoReady + look + (CN && cloudsOn && cloudReady) + shadowKey;
   if (ak !== aerialKey) {
     aerialKey = ak;
     const cp = enc.beginComputePass(tsBegin ? { timestampWrites: { querySet: tsBegin, beginningOfPassWriteIndex: 0 } } : undefined);
@@ -2631,8 +2657,8 @@ function drawScene(enc, frame, t, timestamps) {
     cp.end();
     tsBegin = null;
   }
-  const cloudsNow = cloudPipe && cloudsOn && cloudReady;
-  if (cloudPipe && !cloudsNow) { skyGroup = noCloudGroup; cloudOverNow = null; }
+  const cloudsNow = CN && cloudsOn && cloudReady;
+  if (CN && !cloudsNow) { skyGroup = noCloudGroup; cloudOverNow = null; }
   if (cloudsNow) {
     // 影の地図（カメラが 1 km 動いたときだけ）
     const anchor = shadowAnchor().join() + (atmoReady ? 'a' : '');
@@ -2834,7 +2860,7 @@ function render() {
   const t0 = performance.now();
   resize();
   // 雲のノイズ: 雲を出すとき、できるまで毎コマ少しずつ作る
-  if (CN && cloudsOn && !cloudReady) cloudGenTick();
+  if (CN && cloudsOn && !cloudReady && cloudPipesReady) cloudGenTick();
   const now = performance.now(), key = cam.pos.join() + cam.dir.join() + cam.up.join();
   if (key !== lastCam) { lastCam = key; movedAt = now; }
   const fast = SAMPLES > 1 && now - movedAt < STILL_MS;
