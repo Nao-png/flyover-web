@@ -284,10 +284,90 @@ function makeNativeWasm(instance) {
     return prog;
   }
 
+  function traverse(a, res4, res6, d8, d1, vtd, uvd, res1, res9, res3Total) {
+    ex.wasm_reset();
+    const pA = alloc(a.byteLength);
+    const pR4 = alloc(res4.byteLength);
+    const pR6 = alloc(res6.byteLength);
+    const pD8 = alloc(d8.length);
+    const pD1 = alloc(Math.max(1, d1.length));
+    const pVtd = alloc(vtd.byteLength);
+    const pUvd = alloc(uvd.byteLength);
+    const pVtx = alloc(res1 * 3 * 4);
+    const pUv = alloc(res3Total * 2 * 4);
+    const pR5 = alloc(res9 * 3 * 4);
+    const pGrp = alloc(res9 * 4);
+    const pSeen = alloc(res1);
+    const pUvof = alloc(res1 * 4);
+    const pDone = alloc(res9);
+    const pStack = alloc(res9 * 3 * 4);
+    const pLater = alloc(res9 * 3 * 4);
+
+    new Int32Array(mem.buffer, pA, a.length).set(a);
+    new Int32Array(mem.buffer, pR4, res4.length).set(res4);
+    new Int32Array(mem.buffer, pR6, res6.length).set(res6);
+    new Uint8Array(mem.buffer, pD8, d8.length).set(d8);
+    if (d1.length) new Uint8Array(mem.buffer, pD1, d1.length).set(d1);
+    new Int32Array(mem.buffer, pVtd, vtd.length).set(vtd);
+    new Int32Array(mem.buffer, pUvd, uvd.length).set(uvd);
+
+    const nUv = ex.c3m_traverse_wasm(
+      pA, pR4, res4.length, pR6, pD8, pD1, pVtd, pUvd,
+      res1, res9, res3Total, pVtx, pUv, pR5, pGrp, pSeen, pUvof, pDone, pStack, pLater
+    );
+    const vtx = new Int32Array(res1 * 3);
+    const uv = new Int32Array(res3Total * 2);
+    const res5 = new Int32Array(res9 * 3);
+    const group = new Int32Array(res9);
+    vtx.set(new Int32Array(mem.buffer, pVtx, vtx.length));
+    uv.set(new Int32Array(mem.buffer, pUv, uv.length));
+    res5.set(new Int32Array(mem.buffer, pR5, res5.length));
+    group.set(new Int32Array(mem.buffer, pGrp, group.length));
+    return { vtx, uv, res5, group, nUv };
+  }
+
+  function assemble(r) {
+    const nUv = r.uvCount, nF = r.facesCount, nVerts = r.vertices.length / 3;
+    ex.wasm_reset();
+    const pInV = alloc(r.vertices.byteLength);
+    const pInUV = alloc(r.uv.byteLength);
+    const pFaces = alloc(r.faces.byteLength);
+    const pR5 = alloc(r.res5.byteLength);
+    const pR8 = alloc(r.res8.length);
+    const pFst = alloc(nUv * 4);
+    const pSnd = alloc(nUv * 4);
+    const pOutV = alloc(nUv * 3 * 4);
+    const pOutUV = alloc(nUv * 2 * 4);
+    const pOutIdx = alloc(3 * nF * 4);
+
+    new Float32Array(mem.buffer, pInV, r.vertices.length).set(r.vertices);
+    new Float32Array(mem.buffer, pInUV, r.uv.length).set(r.uv);
+    new Int32Array(mem.buffer, pFaces, r.faces.length).set(r.faces);
+    new Int32Array(mem.buffer, pR5, r.res5.length).set(r.res5);
+    new Uint8Array(mem.buffer, pR8, r.res8.length).set(r.res8);
+
+    ex.c3m_assemble_wasm(pInV, nVerts, pInUV, pFaces, pR5, pR8, r.res8.length, nUv, nF, pFst, pSnd, pOutV, pOutUV, pOutIdx);
+
+    const V = new Float32Array(nUv * 3), UV = new Float32Array(nUv * 2), idx = new Int32Array(3 * nF);
+    V.set(new Float32Array(mem.buffer, pOutV, V.length));
+    UV.set(new Float32Array(mem.buffer, pOutUV, UV.length));
+    idx.set(new Int32Array(mem.buffer, pOutIdx, idx.length));
+    const groups = new Map();
+    for (let t = 0; t < nF; t++) {
+      const m = r.groups[t];
+      let g = groups.get(m);
+      if (!g) { g = []; groups.set(m, g); }
+      g.push(idx[3 * t], idx[3 * t + 1], idx[3 * t + 2]);
+    }
+    for (const [m, g] of groups) groups.set(m, Int32Array.from(g));
+    return { vertices: V, uv: UV, groups };
+  }
+
   return {
     huffDecode, kBody, kFill, kReplay,
     decodeClers, processClers, clersFused,
     positionProg, uvIndices, uvProg,
+    traverse, assemble,
   };
 }
 

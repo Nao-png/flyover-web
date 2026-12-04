@@ -346,6 +346,7 @@ function processClers(meta, metaCtr, clers, wbo, b5unkn32, res1, a, b) {
 
 // 三角形をたどって頂点と UV を復元する（edgebreaker.py の _traverse）
 function traverse(a, res4, res6, d8, d1, vtd, uvd, res1, res9, res3Total) {
+  if (_wasm && _wasm.traverse) return _wasm.traverse(a, res4, res6, d8, d1, vtd, uvd, res1, res9, res3Total);
   const n4 = res4.length;
   const uv = new Int32Array(res3Total * 2), res5 = new Int32Array(res9 * 3), n5 = res5.length;
   const seen = new Uint8Array(res1), uvof = new Int32Array(res1).fill(-1);
@@ -523,6 +524,7 @@ function decompress(bytes, dv, off, ta, tb) {
 // ---------------------------------------------------------------- C3M（c3m.py）
 // 角ごとの UV 番号で頂点を並べ直す（c3m.py の _assemble）
 function assemble(r) {
+  if (_wasm && _wasm.assemble) return _wasm.assemble(r);
   const nUv = r.uvCount, nF = r.facesCount;
   const fst = new Int32Array(nUv);
   for (let c = 0; c < 3 * nF; c++) fst[r.res5[c]] = r.faces[c];
