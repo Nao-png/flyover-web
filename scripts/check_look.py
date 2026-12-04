@@ -44,14 +44,15 @@ CASES = [
     ("dusk_bay", "light=dusk&traffic=0", "35.6300,139.7600,500m,330h,80t", True, "all"),
 ]
 
-# 読み終わるまで待ってから描き、区画ごとの平均の色を返す（ページの中で動かす）
+# 読み終わるまで（タイルと、大気を使うときは大気の表も）待ってから描き、区画ごとの平均の色を返す（ページの中で動かす）。
+# GE は gpu-render.js の一番上の const なので window にはない（typeof で見る）
 MEASURE_JS = """async () => {
   const wait = ms => new Promise(r => setTimeout(r, ms));
-  for (let i = 0; i < 300 && !(window.GE && typeof GE.stats === 'function'); i++) await wait(100);
+  for (let i = 0; i < 300 && !(typeof GE !== 'undefined' && typeof GE.stats === 'function'); i++) await wait(100);
   let calm = 0;
   for (let i = 0; i < 1200; i++) {
     const s = GE.stats();
-    if (s.flyActive === 0 && s.uploads === 0 && s.flyModels > 0 && s.active === 0) { if (++calm >= 10) break; } else calm = 0;
+    if (s.flyActive === 0 && s.uploads === 0 && s.flyModels > 0 && s.active === 0 && (s.atmo || !GE.atmosphere)) { if (++calm >= 10) break; } else calm = 0;
     await wait(100);
   }
   await wait(1500);
