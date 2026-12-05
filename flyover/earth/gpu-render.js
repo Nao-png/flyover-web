@@ -649,12 +649,23 @@ const flyLayout = device.createBindGroupLayout({ entries: [uniformEntry,
   { binding: 4, visibility: FR, texture: {} }, { binding: 5, visibility: FR, texture: {} }, { binding: 6, visibility: FR, texture: {} },
   { binding: 7, visibility: FR, texture: { viewDimension: '3d' } }, { binding: 8, visibility: FR, sampler: {} },
   { binding: 9, visibility: FR, texture: {} }] });
-// 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）
+// 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）。作る計算（makeWaveData、FFT を 64 コマ）は 0.16 秒ほど
+// かかり、起動のときにここで待つと、タイルを読み始めるのもパイプラインを作り始めるのも遅れたので、作業用のスレッドで
+// 作る。届くまでは波のない平らな水面（中身は 0。画面に描けるようになる 1 秒ほど前には届く）
 const waveTex = (() => {
-  const [w, h, d] = WATER || NIGHT ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
+  const big = WATER || NIGHT;
+  const [w, h, d] = big ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
   const tex = device.createTexture({ size: [w, h, d], dimension: '3d', format: 'rg8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-  const data = WATER || NIGHT ? makeWaveData() : new Int8Array(2);
-  device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 2, rowsPerImage: h }, [w, h, d]);
+  const put = data => device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 2, rowsPerImage: h }, [w, h, d]);
+  if (!big) { put(new Int8Array(2)); return tex; }
+  put(new Int8Array(w * h * d * 2));
+  const src = `importScripts(${JSON.stringify(new URL('gpu-water.js', location.href).href)});
+const d = makeWaveData(); postMessage(d, [d.buffer]);`;
+  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  const done = () => { worker.terminate(); URL.revokeObjectURL(url); };
+  worker.onmessage = ({ data }) => { put(data); dirty = true; done(); };
+  worker.onerror = e => { e.preventDefault(); done(); put(makeWaveData()); dirty = true; };   // スレッドで作れなければここで
   return tex;
 })();
 const waveView = waveTex.createView();
@@ -1165,9 +1176,11 @@ const pipeFor = (fmt, entry) => {
     fragment: { module: mipModule, entryPoint: entry, targets: [{ format: fmt }] }, primitive: { topology: 'triangle-list' } }));
   return mipPipes.get(k);
 };
-// 写真を GPU に載せるときに使うパイプラインは、起動のときに先に作っておく（使うときに作ると、そのコマが重くなる）
+// 写真を GPU に載せるときに使うパイプラインは、起動のときに先に作っておく（使うときに作ると、そのコマが重くなる）。
+// できるのは待たずに先へ進む（0.2 秒ほどかかり、その間タイルを読み始められなかった）。使うのは、HEVC の展開を頼むの
+// （hevcNext）と描くの（tick）を、下の bcPipe と合わせてできてから（upReady）
 const extPipes = new Map();
-await Promise.all([
+const upPipesP = Promise.all([
   ...[['rgba8unorm', 'fs'], ['r8unorm', 'fs'], ['rg8unorm', 'fs'], ['r8unorm', 'fsY'], ['rg8unorm', 'fsUV']].map(([fmt, entry]) =>
     device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mipModule, entryPoint: 'vs' },
       fragment: { module: mipModule, entryPoint: entry, targets: [{ format: fmt }] }, primitive: { topology: 'triangle-list' } })
@@ -1244,8 +1257,10 @@ fn bc4(v: ptr<function, array<u32, 16>>) -> vec2u {
   out[o] = x.x; out[o + 1u] = x.y;
   if (p.chans == 2u) { let y = bc4(&c); out[o + 2u] = y.x; out[o + 3u] = y.y; }
 }`;
-const bcPipe = BC ? await device.createComputePipelineAsync({ layout: 'auto',
-  compute: { module: device.createShaderModule({ code: BC_WGSL }), entryPoint: 'main' } }) : null;
+let bcPipe = null, upReady = false;
+const upReadyP = Promise.all([upPipesP, BC && device.createComputePipelineAsync({ layout: 'auto',
+  compute: { module: device.createShaderModule({ code: BC_WGSL }), entryPoint: 'main' } }).then(p => { bcPipe = p; })])
+  .then(() => { upReady = true; });
 const align = (n, a) => Math.ceil(n / a) * a;
 const opfsCache = BC && params.get('opfs') !== '0' && typeof makeOpfsBcCache === 'function' ? makeOpfsBcCache(true) : null;
 const bcBufPool = [], bcUbufPool = [];
@@ -1928,7 +1943,17 @@ let hevcId = 0;
 // 展開にかかった時間（調べる用。GE.stats の hevcDecode）: タイルの数、画像の数、頼んでから全部届くまでの時間の合計、
 // 最初に頼んでから最後に届くまで [ms]
 const hevcStat = { tiles: 0, images: 0, ms: 0, first: 0, last: 0 };
+// 展開は、コマを Y と UV にするパイプライン（upReady）ができる前から始める（専用回路の立ち上げに 0.25 秒ほどかかる。
+// 前はパイプラインができてから頼み、最初のコマが出てくるまでさらに待っていた）。できるまでに届いたものは hevcEarly に
+// 取っておき、できたら順に処理する。終わったことも取っておくので、それまでに頼むのは 1 つの展開器に HEVC_DEPTH 個まで
+// （抱えるコマは多くてもその分だけ）
+const hevcEarly = [];
 for (const w of hevcWorkers) w.worker.onmessage = ({ data }) => {
+  if (!upReady) { hevcEarly.push([w, data]); return; }
+  hevcMsg(w, data);
+};
+upReadyP.then(() => { for (const [w, data] of hevcEarly.splice(0)) hevcMsg(w, data); hevcNext(); });
+function hevcMsg(w, data) {
   const job = w.jobs.get(data.id);
   if (!job) { if (data.frame) data.frame.close(); return; }
   if (data.frame) {             // 1 枚ずつ届くコマは、すぐ GPU で Y と UV にする
@@ -1944,7 +1969,7 @@ for (const w of hevcWorkers) w.worker.onmessage = ({ data }) => {
   if (err) { dropFrames(job.parts); job.reject(err); }
   else job.resolve(data.out.map(o => o.part !== undefined ? job.parts[o.part] : o));
   hevcNext();
-};
+}
 function hevcNext() {
   const now = performance.now();
   for (let i = hevcPending.length - 1; i >= 0; i--) {     // しばらく（4 秒）要らなかったものは展開しない
@@ -3060,8 +3085,17 @@ function prefetch(now) {
   selectFlyover(frustumPlanes(wvp), canvas.clientHeight, aspect);
 }
 function tick(now) {
-  if (!pipesMain) {
-    try { prefetch(now); } catch (e) { console.error(e); }
+  if (!pipesMain || !upReady) {
+    try {
+      prefetch(now);
+      // 載せるのに使うパイプラインができていれば、描けるようになる前から、届いたタイルを GPU に載せておく（画面に描く
+      // パイプラインができるのは 1 秒ほどたってから。前はそれまで載せずに待ち、できてから 0.6 秒ほど載せ続けていた）
+      if (upReady) {
+        flyUploads();
+        for (const u of groundUploads.splice(0, GROUND_UPLOADS_PER_FRAME)) groundUpload(u);
+        flushUploads();
+      }
+    } catch (e) { console.error(e); }
     requestAnimationFrame(tick);
     return;
   }
@@ -3106,7 +3140,7 @@ Object.assign(GE, {
 if (NIGHT && TRAFFIC) setInterval(() => { dirty = true; }, 100);
 // 水面の波を動かす（google のとき）。毎秒 20 コマ（波はゆっくりなので、30 コマと見分けにくく、GPU の時間が 3 分の 2 になる）
 if (WATER) setInterval(() => { if (waveAnim() && !document.hidden) dirty = true; }, 50);
-const pipesP = startPipes();
+const pipesP = upReadyP.then(startPipes);
 requestAnimationFrame(tick);
 await pipesP;
 return GE;
