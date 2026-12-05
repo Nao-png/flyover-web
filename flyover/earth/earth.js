@@ -589,6 +589,10 @@ const MAX_MODELS = 150;
 let hevc = cfg.r3d && typeof VideoDecoder !== 'undefined' && new URLSearchParams(location.search).get('hevc') !== '0'
   && (await VideoDecoder.isConfigSupported({ codec: 'hvc1.3.E.L120.B0', hardwareAcceleration: 'prefer-hardware' })
     .catch(() => ({}))).supported === true;
+// 展開できなかったタイルは、そのタイルだけ JPEG で取り直す（専用回路は、横長の小さい画像（384 x 96 など）を展開
+// できないことがある）。1 つも展開できないまま HEVC_GIVE_UP 個のタイルで失敗したら、以後はすべて JPEG にする
+const HEVC_GIVE_UP = 4;
+let hevcFails = 0, hevcOk = 0;
 const flyUrl = (t, h = hevc) => `${hostBase(t.x + t.y + 1)}/api/flyover/${t.z}/${t.x}/${t.y}.glb${h ? '?hevc=1' : ''}`;
 const BOX_BUDGET = 4;      // 1 コマに地面の高さを調べてよいタイルの数
 let boxBudget = BOX_BUDGET;
@@ -659,7 +663,7 @@ async function load(t) {
   t.abort = new AbortController();
   const t0 = performance.now();
   try {
-    const useHevc = hevc;
+    const useHevc = hevc && !t.noHevc;
     const r = await fetch(flyUrl(t, useHevc), { signal: t.abort.signal });
     if (r.status === 204) { t.state = 'empty'; return; }
     if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -1468,10 +1472,14 @@ async function makeModel(t, buf, useHevc) {
         const th = performance.now();
         planes = await hevcDecode(t, images);
         t.hevcMs = performance.now() - th;
+        hevcOk++;
       } catch (e) {
         if (e.name === 'AbortError') throw e;
-        hevc = false;           // 以後は JPEG で受け取る
-        e.retry = 'HEVC を展開できないので、JPEG にする';
+        t.noHevc = true;        // このタイルは JPEG で取り直す
+        if (++hevcFails >= HEVC_GIVE_UP && !hevcOk) {
+          hevc = false;         // 以後はすべて JPEG で受け取る
+          e.retry = 'HEVC を展開できないので、JPEG にする';
+        } else e.retry = `HEVC を展開できないので、このタイル（${t.z}/${t.x}/${t.y}）は JPEG にする`;
         throw e;
       }
     }

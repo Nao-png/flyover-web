@@ -75,6 +75,12 @@ function setView(lat, lon, h, heading, tilt) {
 }
 let dirty = true;
 let selStale = true;     // 選んだあとにタイルが届いた（選び直すと描けるものが増える）
+// URL の # の視点（#緯度,経度,高度m,方位h,傾きt。gpu-ui.js と同じ）を、ここでも先に入れておく。gpu-ui.js が動くのは
+// 描くパイプラインができてからなので、それまでの間に読み始めるタイル（prefetch）を、その視点で選ぶため
+{
+  const m = location.hash.slice(1).split(',').map(parseFloat);
+  if (m.length >= 3 && m.slice(0, 3).every(Number.isFinite)) setView(m[0], m[1], m[2], m[3] || 0, m[4] || 0);
+}
 
 // ---------------------------------------------------------------- 見た目の設定
 
@@ -643,12 +649,23 @@ const flyLayout = device.createBindGroupLayout({ entries: [uniformEntry,
   { binding: 4, visibility: FR, texture: {} }, { binding: 5, visibility: FR, texture: {} }, { binding: 6, visibility: FR, texture: {} },
   { binding: 7, visibility: FR, texture: { viewDimension: '3d' } }, { binding: 8, visibility: FR, sampler: {} },
   { binding: 9, visibility: FR, texture: {} }] });
-// 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）
+// 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）。作る計算（makeWaveData、FFT を 64 コマ）は 0.16 秒ほど
+// かかり、起動のときにここで待つと、タイルを読み始めるのもパイプラインを作り始めるのも遅れたので、作業用のスレッドで
+// 作る。届くまでは波のない平らな水面（中身は 0。画面に描けるようになる 1 秒ほど前には届く）
 const waveTex = (() => {
-  const [w, h, d] = WATER || NIGHT ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
+  const big = WATER || NIGHT;
+  const [w, h, d] = big ? [WAVE_N, WAVE_N, WAVE_T] : [1, 1, 1];
   const tex = device.createTexture({ size: [w, h, d], dimension: '3d', format: 'rg8snorm', usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
-  const data = WATER || NIGHT ? makeWaveData() : new Int8Array(2);
-  device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 2, rowsPerImage: h }, [w, h, d]);
+  const put = data => device.queue.writeTexture({ texture: tex }, data, { bytesPerRow: w * 2, rowsPerImage: h }, [w, h, d]);
+  if (!big) { put(new Int8Array(2)); return tex; }
+  put(new Int8Array(w * h * d * 2));
+  const src = `importScripts(${JSON.stringify(new URL('gpu-water.js', location.href).href)});
+const d = makeWaveData(); postMessage(d, [d.buffer]);`;
+  const url = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  const worker = new Worker(url);
+  const done = () => { worker.terminate(); URL.revokeObjectURL(url); };
+  worker.onmessage = ({ data }) => { put(data); dirty = true; done(); };
+  worker.onerror = e => { e.preventDefault(); done(); put(makeWaveData()); dirty = true; };   // スレッドで作れなければここで
   return tex;
 })();
 const waveView = waveTex.createView();
@@ -900,12 +917,17 @@ async function makePipes(samples) {
   return { sky, ground, groundFb, meshU16, meshF32, yuvU16, yuvF32, splat, depthOnly: depthOnlyPipe };
 }
 const oitModule = device.createShaderModule({ code: OIT_WGSL });
-const [pipesMain, pipes1, oitPipe] = await Promise.all([makePipes(SAMPLES), SAMPLES === 1 ? null : makePipes(1),
+// 画面に描くパイプラインは、できるのを待たずに先へ進む（作るのに 0.7 秒ほどかかる）。できるまでの間は、描かずに
+// タイルを選んで読み始めておく（下の prefetch）。描くのと GE.ready は、できてから。作り始めるのは、写真を GPU に
+// 載せるのに使う小さなパイプライン（下の extPipes・bcPipe など）ができてから（同時に作ると、それが後回しになり、
+// タイルを読み始めるのが遅れた）
+let pipesMain = null, pipes1 = null, oitPipe = null, pipesOne = null;
+const startPipes = () => Promise.all([makePipes(SAMPLES), SAMPLES === 1 ? null : makePipes(1),
   device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: oitModule, entryPoint: 'vs' },
     fragment: { module: oitModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT, blend: {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
-    primitive: { topology: 'triangle-list' } })]);
-const pipesOne = pipes1 || pipesMain;
+    primitive: { topology: 'triangle-list' } })])
+  .then(([main, one, oit]) => { pipesMain = main; pipes1 = one; oitPipe = oit; pipesOne = one || main; });
 
 // ---------------------------------------------------------------- 建物の影の地図（SHADOWS のとき）
 // 太陽から見た正射影で、建物（Flyover のメッシュ。木のスプラットは影を落とさない）の深さを描く。範囲は、カメラの真下の
@@ -1154,9 +1176,11 @@ const pipeFor = (fmt, entry) => {
     fragment: { module: mipModule, entryPoint: entry, targets: [{ format: fmt }] }, primitive: { topology: 'triangle-list' } }));
   return mipPipes.get(k);
 };
-// 写真を GPU に載せるときに使うパイプラインは、起動のときに先に作っておく（使うときに作ると、そのコマが重くなる）
+// 写真を GPU に載せるときに使うパイプラインは、起動のときに先に作っておく（使うときに作ると、そのコマが重くなる）。
+// できるのは待たずに先へ進む（0.2 秒ほどかかり、その間タイルを読み始められなかった）。使うのは、HEVC の展開を頼むの
+// （hevcNext）と描くの（tick）を、下の bcPipe と合わせてできてから（upReady）
 const extPipes = new Map();
-await Promise.all([
+const upPipesP = Promise.all([
   ...[['rgba8unorm', 'fs'], ['r8unorm', 'fs'], ['rg8unorm', 'fs'], ['r8unorm', 'fsY'], ['rg8unorm', 'fsUV']].map(([fmt, entry]) =>
     device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: mipModule, entryPoint: 'vs' },
       fragment: { module: mipModule, entryPoint: entry, targets: [{ format: fmt }] }, primitive: { topology: 'triangle-list' } })
@@ -1240,8 +1264,10 @@ fn bc4(v: ptr<function, array<u32, 16>>) -> vec2u {
   out[o] = x.x; out[o + 1u] = x.y;
   if (p.chans == 2u) { let y = bc4(&c); out[o + 2u] = y.x; out[o + 3u] = y.y; }
 }`;
-const bcPipe = BC ? await device.createComputePipelineAsync({ layout: 'auto',
-  compute: { module: device.createShaderModule({ code: BC_WGSL }), entryPoint: 'main' } }) : null;
+let bcPipe = null, upReady = false;
+const upReadyP = Promise.all([upPipesP, BC && device.createComputePipelineAsync({ layout: 'auto',
+  compute: { module: device.createShaderModule({ code: BC_WGSL }), entryPoint: 'main' } }).then(p => { bcPipe = p; })])
+  .then(() => { upReady = true; });
 const align = (n, a) => Math.ceil(n / a) * a;
 const opfsCache = BC && params.get('opfs') !== '0' && typeof makeOpfsBcCache === 'function' ? makeOpfsBcCache(true) : null;
 const bcBufPool = [], bcUbufPool = [];
@@ -1360,7 +1386,7 @@ function yuvTextures(src, acc) {
 }
 // 展開したコマ（VideoFrame）から、RGB の画像を作らずに直接 Y と UV のテクスチャに。コマは命令を送ったらすぐ閉じる
 // （専用回路のコマを抱えていると、次の展開が詰まる）
-function frameTextures(frame, acc) {
+function frameTextures(frame, acc, opfsKey = null) {
   try {
     const w = frame.visibleRect.width, h = frame.visibleRect.height;
     const ext = device.importExternalTexture({ source: frame });
@@ -1369,7 +1395,7 @@ function frameTextures(frame, acc) {
     for (const [t, entry] of [[y, 'fsY'], [uv, 'fsUV']]) blit(enc, extPipes.get(entry), ext, t.tex.createView({ baseMipLevel: 0, mipLevelCount: 1 }));
     makeMips(enc, y.tex, y.levels);
     makeMips(enc, uv.tex, uv.levels);
-    const out = { ...bcYuv({ y: y.tex, uv: uv.tex }), ready: true };
+    const out = { ...bcYuv({ y: y.tex, uv: uv.tex }, opfsKey), ready: true };
     upDone();
     return out;
   } finally { afterUpload(() => frame.close()); }
@@ -1925,11 +1951,21 @@ let hevcId = 0;
 // 展開にかかった時間（調べる用。GE.stats の hevcDecode）: タイルの数、画像の数、頼んでから全部届くまでの時間の合計、
 // 最初に頼んでから最後に届くまで [ms]
 const hevcStat = { tiles: 0, images: 0, ms: 0, first: 0, last: 0 };
+// 展開は、コマを Y と UV にするパイプライン（upReady）ができる前から始める（専用回路の立ち上げに 0.25 秒ほどかかる。
+// 前はパイプラインができてから頼み、最初のコマが出てくるまでさらに待っていた）。できるまでに届いたものは hevcEarly に
+// 取っておき、できたら順に処理する。終わったことも取っておくので、それまでに頼むのは 1 つの展開器に HEVC_DEPTH 個まで
+// （抱えるコマは多くてもその分だけ）
+const hevcEarly = [];
 for (const w of hevcWorkers) w.worker.onmessage = ({ data }) => {
+  if (!upReady) { hevcEarly.push([w, data]); return; }
+  hevcMsg(w, data);
+};
+upReadyP.then(() => { for (const [w, data] of hevcEarly.splice(0)) hevcMsg(w, data); hevcNext(); });
+function hevcMsg(w, data) {
   const job = w.jobs.get(data.id);
   if (!job) { if (data.frame) data.frame.close(); return; }
   if (data.frame) {             // 1 枚ずつ届くコマは、すぐ GPU で Y と UV にする
-    try { job.parts[data.part] = frameTextures(data.frame, 'fly'); } catch (e) { job.partError = e; }
+    try { job.parts[data.part] = frameTextures(data.frame, 'fly', job.keys && job.keys[data.part]); } catch (e) { job.partError = e; }
     return;
   }
   w.jobs.delete(data.id);
@@ -1941,7 +1977,7 @@ for (const w of hevcWorkers) w.worker.onmessage = ({ data }) => {
   if (err) { dropFrames(job.parts); job.reject(err); }
   else job.resolve(data.out.map(o => o.part !== undefined ? job.parts[o.part] : o));
   hevcNext();
-};
+}
 function hevcNext() {
   const now = performance.now();
   for (let i = hevcPending.length - 1; i >= 0; i--) {     // しばらく（4 秒）要らなかったものは展開しない
@@ -1964,7 +2000,13 @@ function hevcNext() {
     }
   }
 }
-const hevcDecode = (t, images) => new Promise((resolve, reject) => { hevcPending.push({ t, images, resolve, reject }); hevcNext(); });
+// keys: 画像ごとの OPFS の鍵（あれば、BC に圧縮したものを OPFS に覚えておき、次に開いたときは展開しない）
+const hevcDecode = (t, images, keys = null) => new Promise((resolve, reject) => { hevcPending.push({ t, images, keys, resolve, reject }); hevcNext(); });
+// HEVC を展開できなかったタイルは、そのタイルだけ JPEG で取り直す（GPU の専用回路は、横長の小さい画像（384 x 96 や
+// 480 x 128）を展開できないことがある。その 1 枚のためにページ全体を JPEG にすると、ほかのタイルまで遅くなる）。
+// 1 つも展開できないまま HEVC_GIVE_UP 個のタイルで失敗したら、専用回路が使えないとみなして以後はすべて JPEG にする
+const HEVC_GIVE_UP = 4;
+let hevcFails = 0;
 
 const flySphere = new Map();      // タイル -> 読んだときの建物の範囲の球（捨てても覚えておく）
 class FTile {
@@ -2049,8 +2091,9 @@ function glbParts(buf) {
 async function flyLoad(t) {
   t.state = 'loading'; flyActive++; flyLoading.add(t);
   const ac = t.abort = new AbortController();
-  const useHevc = hevc;
+  const useHevc = hevc && !t.noHevc;
   let frames = [], queued = false;
+  const tm = { key: t.key, start: performance.now() };   // 段階ごとの時刻（調べる用。GE.flyLog）
   // 夜景の道路の画像（OpenStreetMap。取れなければ、道路は写真と高さから見当をつける）
   const roadsP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 1)}/api/roads/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
     .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
@@ -2071,26 +2114,36 @@ async function flyLoad(t) {
       if (!r.ok) throw new Error('HTTP ' + r.status);
       buf = new Uint8Array(await r.arrayBuffer());
     }
+    tm.fetched = performance.now();
     let { json: g, bin } = glbParts(buf);
     const view = i => { const v = g.bufferViews[i]; return bin.subarray(v.byteOffset || 0, (v.byteOffset || 0) + v.byteLength); };
     t.captured = g.asset.extras && g.asset.extras.captured;
     if (t.z === FLY.max && t.captured !== undefined) capturedKnown.set(t.x + '/' + t.y, t.captured || null);
-    // 画像: HEVC は展開する（展開できなければ、以後は JPEG で受け取る）。ほかは JPEG・PNG のまま
+    // 画像: HEVC は展開する（展開できなければ、このタイルは JPEG で取り直す）。ほかは JPEG・PNG のまま
     const hv = g.materials.map(m => m.extras && m.extras.hevc).filter(Boolean).sort((a, b) => a.slab - b.slab);
     if (hv.length) {
       let cachedSlabs = null;
-      if (opfsCache && season === undefined) {
-        const keys = hv.map(h => `${t.key}_s${h.slab}_${h.data}`);
+      const keys = opfsCache && season === undefined ? hv.map(h => `${t.key}_s${h.slab}_${h.data}`) : null;
+      if (keys) {
+        tm.opfs0 = performance.now();
         const got = await Promise.all(keys.map(k => opfsCache.get(k)));
+        tm.opfs1 = performance.now();
         if (got.every(Boolean)) cachedSlabs = got;
       }
       if (cachedSlabs) {
         frames = cachedSlabs.map(c => ({ opfsBC: c }));
+        tm.opfsHit = true;
       } else try {
-        frames = await hevcDecode(t, hv.map(h => ({ config: view(h.config).slice(), data: view(h.data).slice() })));
+        tm.dec0 = performance.now();
+        frames = await hevcDecode(t, hv.map(h => ({ config: view(h.config).slice(), data: view(h.data).slice() })), keys);
+        tm.dec1 = performance.now(); tm.images = hv.length;
       } catch (e) {
         if (e.name !== 'AbortError' && RAW) throw e;       // そのまま読むときは JPEG にできない
-        if (e.name !== 'AbortError') { hevc = false; console.warn('HEVC を展開できないので、JPEG にする', e); }
+        if (e.name !== 'AbortError') {
+          t.noHevc = true;
+          if (++hevcFails >= HEVC_GIVE_UP && !hevcStat.tiles) { hevc = false; console.warn('HEVC を展開できないので、JPEG にする', e); }
+          else console.warn('HEVC を展開できないので、このタイルは JPEG にする', t.key, e);
+        }
         t.state = 'none';
         return;
       }
@@ -2117,7 +2170,9 @@ async function flyLoad(t) {
     }
     const images = await Promise.all((g.images || []).map((im, i) => need.has(i)
       ? decodeImage(view(im.bufferView), im.mimeType, false) : null));
-    uploads.push({ t, g, bin, frames, images, roads: roadsP && await roadsP, areas: areasP && await areasP, dirs: dirsP && await dirsP });
+    const roads = roadsP && await roadsP, areas = areasP && await areasP, dirs = dirsP && await dirsP;
+    tm.queued = performance.now();
+    uploads.push({ t, g, bin, frames, images, roads, areas, dirs, tm });
     queued = true;
     if (light) setSun0(t);
   } catch (e) {
@@ -2126,6 +2181,18 @@ async function flyLoad(t) {
   } finally {
     if (!queued) dropFrames(frames);
     flyActive--; flyLoading.delete(t); t.abort = null; dirty = true;
+    flyRefill();
+  }
+}
+// 読み込みに空きができたら、選び直すのを待たずに、前に選んだときの順で続きを読み始める（選び直すのは SEL_SOFT_MS〜
+// SEL_MAX_MS ごとなので、前は空きが最大 0.4 秒ほど埋まらず、読み始めが FLY_ACTIVE 個ずつの波になっていた）。
+// しばらく（1 秒）選ばれていないものは読まない
+let flyQueue = [];
+function flyRefill() {
+  const now = performance.now();
+  while (flyActive < FLY_ACTIVE && flyQueue.length) {
+    const t = flyQueue.shift();
+    if (t.state === 'none' && now - t.wantedAt < 1000) flyLoad(t);
   }
 }
 // 夜景の街灯用: タイルの地面の高さ（t.ground からの上向きの高さ [m]）。建物でないメッシュも入っているので、頂点の高さの
@@ -2181,7 +2248,7 @@ function lowGround(t, g, bin, center, step) {
 }
 // glb の形（flyover/glb.py の tile_glb）: 位置は int16 x 4（4 つ目は HEVC の材質の番号）で、ノードの translation（中心）と
 // scale（1 刻みの長さ）で戻す
-function upload({ t, g, bin, frames, images, roads, areas, dirs }) {
+function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
   const node = g.nodes[0], center = node.translation, step = node.scale[0];
   const used = new Set();
   for (const p of g.meshes[0].primitives) {
@@ -2202,8 +2269,11 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs }) {
     let tx;
     if (f.opfsBC) {
       const c = f.opfsBC;
+      // UV は縦横が半分なので、ミップマップの段数は Y より少ない（photoTexture と同じ式で求める。OPFS には Y の段数しかない。
+      // 前は Y の段数で作ろうとしてテクスチャが作れず、そのコマの描画が丸ごと無効になって画面が真っ黒になった）
+      const uvLevels = Math.floor(Math.log2(Math.max(c.uvW, c.uvH))) + 1;
       tx = { y: bcTextureFromBytes(c.w, c.h, c.levels, 1, c.yBytes, 'fly'),
-             uv: bcTextureFromBytes(c.uvW, c.uvH, c.levels, 2, c.uvBytes, 'fly') };
+             uv: bcTextureFromBytes(c.uvW, c.uvH, uvLevels, 2, c.uvBytes, 'fly') };
     } else if (f.ready) {
       tx = f;
     } else {
@@ -2262,10 +2332,14 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs }) {
     roads: !!roadTex };
   t.state = 'ready'; flyModels++;
   t.usedAt = performance.now();
+  if (tm && flyLog.length < 5000) { tm.ready = t.usedAt; flyLog.push(tm); }
   if (readyLog.length < 5000) readyLog.push([t.usedAt, len(sub(t.ground, cam.pos))]);   // 調べる用（GE.readyLog）     // 載せたばかりのものを、まだ描いていないからと同じコマで捨てない
 }
 // Flyover のタイルが描けるようになった時刻 [ms] とカメラからの距離 [m]（読む順を比べる用）
 const readyLog = [];
+// Flyover のタイルの読み込みの段階ごとの時刻 [ms]（どこで待っているかを見る用）: start 読み始め、fetched 届いた、opfs0・opfs1
+// OPFS を見に行った・答えが来た（opfsHit: あった）、dec0・dec1 HEVC の展開を頼んだ・届いた、queued GPU に載せる列に並んだ、ready 載せた
+const flyLog = [];
 function flyUnload(t) {
   t.model.buf.destroy(); t.model.texs.forEach(dropTexture);
   t.model = null; t.state = 'none'; flyModels--;
@@ -2343,7 +2417,8 @@ function selectFlyover(planes, cssH, aspect) {
     }
   }
   queue.sort((a, b) => a.pri - b.pri);
-  for (const t of queue) { if (flyActive >= FLY_ACTIVE) break; flyLoad(t); }
+  flyQueue = queue;
+  flyRefill();
   // 描く順もカメラに近いものから（手前の建物の深さが先に入り、奥の隠れる所を早く捨てられる）
   for (const o of out) o.d = len(sub(o.t.ground, cam.pos));
   out.sort((a, b) => a.d - b.d);
@@ -3017,11 +3092,38 @@ async function shot(SW, SH) {
 // 動き（操作や読み込み）があるときだけ描く。読み込みだけが進んでいるときは 100 ms ごとに間引く（毎コマ描くと GPU が
 // 埋まり、HEVC の展開が進まない）
 let last = performance.now(), lastLoadFrame = 0, rendered = 0;
+// 描くパイプラインができるまでの間: 描かずに、0.1 秒ごとにタイルを選んで読み始めるだけ（GPU に載せて描くのはできてから）
+let prefetchAt = -Infinity;
+function prefetch(now) {
+  if (now - prefetchAt < 100) return;
+  prefetchAt = now;
+  const dpr = devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
+  const aspect = w / h, wvp = viewProj(w, h, SEL_WIDE).vp;
+  selectGround(wvp, h, aspect);
+  selectFlyover(frustumPlanes(wvp), canvas.clientHeight, aspect);
+}
 function tick(now) {
+  if (!pipesMain || !upReady) {
+    try {
+      prefetch(now);
+      // 載せるのに使うパイプラインができていれば、描けるようになる前から、届いたタイルを GPU に載せておく（画面に描く
+      // パイプラインができるのは 1 秒ほどたってから。前はそれまで載せずに待ち、できてから 0.6 秒ほど載せ続けていた）
+      if (upReady) {
+        flyUploads();
+        for (const u of groundUploads.splice(0, GROUND_UPLOADS_PER_FRAME)) groundUpload(u);
+        flushUploads();
+      }
+    } catch (e) { console.error(e); }
+    requestAnimationFrame(tick);
+    return;
+  }
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   const busy = GE.beforeFrame ? GE.beforeFrame(dt) : false;
-  const loading = active > 0 || flyActive > 0 || uploads.length > 0;
+  // 選び直すべきなのに、まだ選び直していないとき（selStale）も、読み込み中と同じに 0.1 秒おきに描く（タイルが届いても、
+  // 前に選んでから SEL_SOFT_MS たっていないと選び直さない。そのまま何も起きないと描くのが止まり、遠くの地面が粗いまま残った）
+  const loading = active > 0 || flyActive > 0 || uploads.length > 0 || selStale;
   if (!shooting && (dirty || busy || (loading && now - lastLoadFrame > 100))) {
     dirty = false;
     if (loading) lastLoadFrame = now;
@@ -3032,7 +3134,7 @@ function tick(now) {
 
 Object.assign(GE, {
   cfg, cam, setView, fovy, geoid, heightAt, pickTerrain, pickAsync, canvas, rayAt,
-  lastPick: () => lastPick, readyLog: () => readyLog,
+  lastPick: () => lastPick, readyLog: () => readyLog, flyLog: () => flyLog,
   // 調べる用: Flyover のタイルの状態ごとの数（読み込み中・失敗・空・載せた など）
   flyStates: () => { const n = {}; const walk = t => { n[t.state] = (n[t.state] || 0) + 1; if (t.kids) t.kids.forEach(walk); }; flyRoots.forEach(walk); return n; }, capturedOf, capturedKnown, z20Key, shot, rawMode: RAW,
   redraw: () => { dirty = true; }, rendered: () => rendered,
@@ -3059,6 +3161,8 @@ Object.assign(GE, {
 if (NIGHT && TRAFFIC) setInterval(() => { dirty = true; }, 100);
 // 水面の波を動かす（google のとき）。毎秒 20 コマ（波はゆっくりなので、30 コマと見分けにくく、GPU の時間が 3 分の 2 になる）
 if (WATER) setInterval(() => { if (waveAnim() && !document.hidden) dirty = true; }, 50);
+const pipesP = upReadyP.then(startPipes);
 requestAnimationFrame(tick);
+await pipesP;
 return GE;
 })();
