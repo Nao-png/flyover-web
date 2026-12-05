@@ -1957,6 +1957,11 @@ function hevcNext() {
   }
 }
 const hevcDecode = (t, images) => new Promise((resolve, reject) => { hevcPending.push({ t, images, resolve, reject }); hevcNext(); });
+// HEVC を展開できなかったタイルは、そのタイルだけ JPEG で取り直す（GPU の専用回路は、横長の小さい画像（384 x 96 や
+// 480 x 128）を展開できないことがある。その 1 枚のためにページ全体を JPEG にすると、ほかのタイルまで遅くなる）。
+// 1 つも展開できないまま HEVC_GIVE_UP 個のタイルで失敗したら、専用回路が使えないとみなして以後はすべて JPEG にする
+const HEVC_GIVE_UP = 4;
+let hevcFails = 0;
 
 const flySphere = new Map();      // タイル -> 読んだときの建物の範囲の球（捨てても覚えておく）
 class FTile {
@@ -2041,7 +2046,7 @@ function glbParts(buf) {
 async function flyLoad(t) {
   t.state = 'loading'; flyActive++; flyLoading.add(t);
   const ac = t.abort = new AbortController();
-  const useHevc = hevc;
+  const useHevc = hevc && !t.noHevc;
   let frames = [], queued = false;
   // 夜景の道路の画像（OpenStreetMap。取れなければ、道路は写真と高さから見当をつける）
   const roadsP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 1)}/api/roads/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
@@ -2067,7 +2072,7 @@ async function flyLoad(t) {
     const view = i => { const v = g.bufferViews[i]; return bin.subarray(v.byteOffset || 0, (v.byteOffset || 0) + v.byteLength); };
     t.captured = g.asset.extras && g.asset.extras.captured;
     if (t.z === FLY.max && t.captured !== undefined) capturedKnown.set(t.x + '/' + t.y, t.captured || null);
-    // 画像: HEVC は展開する（展開できなければ、以後は JPEG で受け取る）。ほかは JPEG・PNG のまま
+    // 画像: HEVC は展開する（展開できなければ、このタイルは JPEG で取り直す）。ほかは JPEG・PNG のまま
     const hv = g.materials.map(m => m.extras && m.extras.hevc).filter(Boolean).sort((a, b) => a.slab - b.slab);
     if (hv.length) {
       let cachedSlabs = null;
@@ -2082,7 +2087,11 @@ async function flyLoad(t) {
         frames = await hevcDecode(t, hv.map(h => ({ config: view(h.config).slice(), data: view(h.data).slice() })));
       } catch (e) {
         if (e.name !== 'AbortError' && RAW) throw e;       // そのまま読むときは JPEG にできない
-        if (e.name !== 'AbortError') { hevc = false; console.warn('HEVC を展開できないので、JPEG にする', e); }
+        if (e.name !== 'AbortError') {
+          t.noHevc = true;
+          if (++hevcFails >= HEVC_GIVE_UP && !hevcStat.tiles) { hevc = false; console.warn('HEVC を展開できないので、JPEG にする', e); }
+          else console.warn('HEVC を展開できないので、このタイルは JPEG にする', t.key, e);
+        }
         t.state = 'none';
         return;
       }
