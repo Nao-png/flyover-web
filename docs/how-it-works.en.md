@@ -256,6 +256,11 @@ For the 9×9 tiles around Higashi Chaya (about 280 m square, 88 tiles, 150,000 t
 | `flyover/earth/index.html`, `earth.js` | The CesiumJS viewer |
 | `flyover/earth/gpu.html`, `gpu-*.js` | The WebGPU viewer |
 | `flyover/earth/gpu-apple.html` | The WebGPU viewer's apple-only page (only daylight apple without `?light=`. With `<html data-look="apple">`, gpu-render.js does not use look switching, clouds, `?light=`, the night view or season colors, and gpu-night.js, gpu-light.js, gpu-day-look.js, gpu-look-passes.js, gpu-clouds.js and others are not loaded) |
+| `flyover/earth/gpu-render.js` | Ties the WebGPU viewer together (camera, look settings, pipelines, shadows, atmosphere tables, drawing, the per-frame loop) and uses the four files below |
+| `flyover/earth/gpu-shaders.js` | Builds the WebGPU viewer's drawing shaders (atmosphere and haze, ground, Flyover buildings and splats, mipmaps) |
+| `flyover/earth/gpu-textures.js` | Photo textures for the WebGPU viewer (image decoding, mipmaps, BC4/BC5 compression and the OPFS cache, Y and UV from HEVC frames) |
+| `flyover/earth/gpu-ground.js` | Ground tiles for the WebGPU viewer (selecting, loading satellite images and terrain, uploading to the GPU) |
+| `flyover/earth/gpu-flyover.js` | Flyover building tiles for the WebGPU viewer (selecting, loading glb, HEVC decoding, uploading to the GPU, also `?raw=1`) |
 | `flyover/earth/hevc.js` | HEVC decoding (a worker used by both viewers) |
 | `flyover/earth/c3m.js`, `r3d.js` | The browser versions of the C3M and R3D readers (workers for `?raw=1` in the WebGPU viewer) |
 | `flyover/earth/native-wasm.js`, `native.wasm`, `flyover/_native_wasm.c` | WebAssembly versions of parts of that decoding (built with `clang --target=wasm32`; the command is at the top of `_native_wasm.c`) |

@@ -255,6 +255,11 @@ python scripts/serve.py out                                          # http://lo
 | `flyover/earth/index.html`、`earth.js` | CesiumJS 版のビューア |
 | `flyover/earth/gpu.html`、`gpu-*.js` | WebGPU 版のビューア |
 | `flyover/earth/gpu-apple.html` | WebGPU 版の apple 専用のページ（`?light=` のない昼の apple だけ。`<html data-look="apple">` で、gpu-render.js が色合いの切り替え・雲・`?light=`・夜景・季節の色を使わない。gpu-night.js・gpu-light.js・gpu-day-look.js・gpu-look-passes.js・gpu-clouds.js などは読み込まない） |
+| `flyover/earth/gpu-render.js` | WebGPU 版の描画のまとめ役（カメラ、見た目の設定、パイプライン、影、大気の表、描く、毎コマ）。下の 4 つを呼んで使う |
+| `flyover/earth/gpu-shaders.js` | WebGPU 版の描くシェーダー（大気とかすみ、地面、Flyover の建物とスプラット、ミップマップ）を組み立てる |
+| `flyover/earth/gpu-textures.js` | WebGPU 版の写真のテクスチャ（画像の展開、ミップマップ、BC4・BC5 への圧縮と OPFS のキャッシュ、HEVC のコマから Y と UV を作る） |
+| `flyover/earth/gpu-ground.js` | WebGPU 版の地面のタイル（選ぶ、衛星画像と地形を読む、GPU に載せる） |
+| `flyover/earth/gpu-flyover.js` | WebGPU 版の Flyover の建物のタイル（選ぶ、glb を読む、HEVC の展開、GPU に載せる。`?raw=1` も） |
 | `flyover/earth/hevc.js` | HEVC の展開（両方のビューアで使うワーカー） |
 | `flyover/earth/c3m.js`、`r3d.js` | C3M・R3D の読み取りのブラウザ版（WebGPU 版の `?raw=1` で使うワーカー） |
 | `flyover/earth/native-wasm.js`、`native.wasm`、`flyover/_native_wasm.c` | その展開の一部の WebAssembly 版（`clang --target=wasm32` で作る。作り方は `_native_wasm.c` の先頭） |
