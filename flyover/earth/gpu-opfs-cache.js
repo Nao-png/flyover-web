@@ -8,7 +8,7 @@
 function makeOpfsBcCache(enabled = true) {
   const MAGIC = 0x31594342; // 'BCY1'
   const DIR_NAME = 'flyover-bc-v1';
-  const MAX_PENDING_WRITES = 8;
+  const MAX_PENDING_WRITES = 32;   // 開いたときは 100 枚以上がまとめて届くので、8 では大半を書けなかった
   const stats = { hits: 0, misses: 0, writes: 0, enabled: false };
 
   let dirP = null;
