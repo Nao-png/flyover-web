@@ -3102,7 +3102,9 @@ function tick(now) {
   const dt = Math.min(0.1, (now - last) / 1000);
   last = now;
   const busy = GE.beforeFrame ? GE.beforeFrame(dt) : false;
-  const loading = active > 0 || flyActive > 0 || uploads.length > 0;
+  // 選び直すべきなのに、まだ選び直していないとき（selStale）も、読み込み中と同じに 0.1 秒おきに描く（タイルが届いても、
+  // 前に選んでから SEL_SOFT_MS たっていないと選び直さない。そのまま何も起きないと描くのが止まり、遠くの地面が粗いまま残った）
+  const loading = active > 0 || flyActive > 0 || uploads.length > 0 || selStale;
   if (!shooting && (dirty || busy || (loading && now - lastLoadFrame > 100))) {
     dirty = false;
     if (loading) lastLoadFrame = now;
