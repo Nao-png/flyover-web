@@ -22,6 +22,14 @@ const FLY = { min: cfg.minZoom, max: cfg.maxZoom };
 const SHOW_PX = 175 / devicePixelRatio;
 const FLY_REFINE_PX = (Number(params.get('lodpx')) || 520) / devicePixelRatio;   // CSS px（?lodpx= で変えられる）
 const FLY_ACTIVE = 48, KEEP_MS = 5000, MAX_MODELS = 150, UPLOADS_PER_FRAME = 4;
+// 見えるかどうかは、タイルを囲む球で決める。高さの範囲は同じ位置の地面のタイルで覚えたものを使うが、粗い地面のタイル
+// （ズーム FLY_COARSE_Z 以下）の範囲は山まで含んで大きく、画面の外のタイルまで見えるとみなして読んでいた（東京で、
+// 読んだタイルの 2〜4 割は最後には画面の外だった）。そういうタイルは読む順を後回しにする（順の値を FLY_PEN 倍）。
+// 読むまでの間に細かい地面のタイルの高さが届けば、それで見えるかを決め直すので、画面の外のものは読まずに済む
+// （昼は開いてから揃うまで 0.6〜1.9 秒ほど早くなり、読むタイルが最大 2.5 割減った。夜景は変わらない）。?flypen= で
+// 変えられる（1 で前と同じ）。
+// 待たせると（読まずにおくと）、地面のタイルが届くのが遅い夜景で全体が遅れたので、順を下げるだけにしている
+const FLY_COARSE_Z = 8, FLY_PEN = Math.max(1, Number(params.get('flypen')) || 4);
 // カメラが止まっている間は、1 コマに UPLOADS_STILL まで載せる（コマが重くなっても目立たない。展開を同時にするようにしたら、
 // 載せるのを待つようになった）。?upstill= で変えられる（4 で前と同じ）
 const UPLOADS_STILL = Math.max(1, Math.round(Number(params.get('upstill')) || 16));
@@ -171,10 +179,11 @@ class FTile {
   // 範囲に建物の高さ（600 m）を足したもの。捨てても戻らないので、判断が行ったり来たりしない
   sphere() {
     const known = flySphere.get(this.key);
-    if (known) return known;
+    if (known) { this.coarse = false; return known; }
     let z = this.z, x = this.x, y = this.y, r;
     while (z >= 1 && !(r = heightRange.get(z + '/' + x + '/' + y))) { z--; x >>= 1; y >>= 1; }
     r = r || UNKNOWN_RANGE;
+    this.coarse = z <= FLY_COARSE_Z;
     if (r !== this._range) {
       this._range = r;
       const lo = r[0], hi = r[1] + 600;
@@ -505,6 +514,7 @@ function selectFlyover(planes, cssH, aspect) {
       t.wanted = fframe; t.wantedAt = now;
       t.pri = LOAD_CENTER ? fromCenter(t, d) : d * (1 + fromCenter(t, d));
       if (t.state === 'failed' && now - t.failedAt > 15000) t.state = 'none';
+      if (t.coarse) t.pri *= FLY_PEN;       // 高さが粗いものは後回しに（上の FLY_PEN）
       if (t.state === 'none') queue.push(t);
     };
     const loadedCover = (t, depth) => {
