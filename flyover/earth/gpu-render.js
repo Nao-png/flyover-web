@@ -1166,9 +1166,16 @@ await Promise.all([
       fragment: { module: extModule, entryPoint: entry, targets: [{ format: fmt }] }, primitive: { topology: 'triangle-list' } })
       .then(p => extPipes.set(entry, p))),
 ]);
+const blitCache = new WeakMap();
 function blit(enc, pipe, src, dst) {
-  const bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
-    { binding: 0, resource: mipSampler }, { binding: 1, resource: src }] });
+  let m = blitCache.get(pipe);
+  if (!m) { m = new WeakMap(); blitCache.set(pipe, m); }
+  let bind = m.get(src);
+  if (!bind) {
+    bind = device.createBindGroup({ layout: pipe.getBindGroupLayout(0), entries: [
+      { binding: 0, resource: mipSampler }, { binding: 1, resource: src }] });
+    m.set(src, bind);
+  }
   const pass = enc.beginRenderPass({ colorAttachments: [{ view: dst, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 1] }] });
   pass.setPipeline(pipe); pass.setBindGroup(0, bind); pass.draw(3); pass.end();
 }
@@ -1524,7 +1531,8 @@ function frameData(vp, pickM) {
   const [az, el] = atmoSun.map(d => d * RAD);
   const sun = norm(add(add(mul(east, Math.sin(az) * Math.cos(el)), mul(north, Math.cos(az) * Math.cos(el))), mul(up, Math.sin(el))));
   const mode = !atmoReady ? 0 : look === 'apple' ? 1 : 2;
-  const f = new Float32Array(92);
+  const f = frameData._f || (frameData._f = new Float32Array(92));
+  f.fill(0);
   // 夜は空とかすみの明るさを落とす（沈んだ太陽の残りの光で空が灰色や橙にならないよう、ほぼ黒に）
   // sun.w: かすみの表の一番遠い距離 [m]（見える地平線まで + 200 km。山や雲の分）。カメラが 30 km より高いときは 0 で、
   // 表を使わず頂点ごとに計算する（大気の外からだと、大気に入る所でかすみが急に変わり、表では縞になる。高い所から
@@ -2557,7 +2565,7 @@ function prepare(W, H, cssH, force = false, fast = false) {
 // 動かしている間は MSAA を使わず 1 倍で描く（GPU の時間が 2〜4 ms 減る）。カメラが止まって STILL_MS たったら、
 // 4 倍で描き直す（止まった画面は今までどおり）
 const STILL_MS = 150;
-let msaaTex = null, depthTex = null, sceneTex = null, W = 0, H = 0;
+let msaaTex = null, msaaView = null, depthTex = null, depthView = null, depthOnlyView = null, sceneTex = null, sceneView = null, W = 0, H = 0;
 // 動かしている間は、縦横 MOVE_SCALE 倍（既定 0.75。画素は 56%）で描いて画面に引き伸ばす（描く画素の数がほぼそのまま
 // 効く。1600 x 1000 の夜景で 1 コマ 39 ms → 25 ms ほど）。止まったら元の大きさで描き直す。?scale=1 で縮めない
 const MOVE_SCALE = Math.min(Math.max(num('scale', 0.75), 0.25), 1);
@@ -2611,9 +2619,13 @@ function resize() {
   if (sceneTex) sceneTex.destroy();
   // にじみや明るさの曲線などを足すときは、いったんこの画像に描いてから画面に重ねる
   sceneTex = HDR || godrays || looks.any ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  sceneView = sceneTex ? sceneTex.createView() : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+  msaaView = msaaTex ? msaaTex.createView() : null;
   depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  depthView = depthTex.createView();
+  depthOnlyView = depthTex.createView({ aspect: 'depth-only' });
   if (oitMain) oitMain.destroy();
   oitMain = oitTextures(W, H, SAMPLES);
   dirty = true;
@@ -2624,7 +2636,7 @@ function fastTextures(w0, h0, scale = MOVE_SCALE) {
   const color = device.createTexture({ size: [w, h], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const depth = device.createTexture({ size: [w, h], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const oit = oitTextures(w, h, 1);
-  return { w, h, color, depth, oit, destroy: () => { color.destroy(); depth.destroy(); oit.destroy(); } };
+  return { w, h, color, depth, colorView: color.createView(), depthView: depth.createView(), depthOnlyView: depth.createView({ aspect: 'depth-only' }), oit, destroy: () => { color.destroy(); depth.destroy(); oit.destroy(); } };
 }
 // 木をためるテクスチャ: 1 倍のもの（重ねるときに読む）と、MSAA のもの（samples > 1 のとき。1 倍に解決する）
 function oitTextures(w, h, samples) {
@@ -2703,9 +2715,16 @@ function drawScene(enc, frame, t, timestamps) {
     const { c, camKey, ready } = cloudOverNow, ov = cloudAccumStep(c.over, camKey, frame.vp, cam.pos, ready), k = t.ms ? 0 : 1;
     const po = enc.beginRenderPass({ colorAttachments: [{ view: ov.write, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }] });
     po.setPipeline(overPipes[k]);
-    po.setBindGroup(0, device.createBindGroup({ layout: overLayouts[k], entries: [...noiseResources,
-      { binding: 16, resource: ov.hist }, { binding: 17, resource: { buffer: c.over.uni } },
-      { binding: t.ms ? 18 : 19, resource: t.depthTex.createView({ aspect: 'depth-only' }) }] }));
+    c.over._poBG = c.over._poBG || [new WeakMap(), new WeakMap()];
+    let poPair = c.over._poBG[k].get(t.depthTex);
+    if (!poPair) {
+      const dv = t.depthOnlyView || t.depthTex.createView({ aspect: 'depth-only' });
+      poPair = [0, 1].map(idx => device.createBindGroup({ layout: overLayouts[k], entries: [...noiseResources,
+        { binding: 16, resource: c.over.views[idx] }, { binding: 17, resource: { buffer: c.over.uni } },
+        { binding: t.ms ? 18 : 19, resource: dv }] }));
+      c.over._poBG[k].set(t.depthTex, poPair);
+    }
+    po.setBindGroup(0, poPair[ov.hist === c.over.views[0] ? 0 : 1]);
     po.setBindGroup(1, groupMain); po.draw(3);
     po.end();
     overView = ov.write;
@@ -2876,18 +2895,18 @@ function render() {
   if (fast || waves) {
     // 縮めて描き、にじみを足しながら（にじみがなければそのまま）画面に引き伸ばす（波だけのときは元の大きさで）
     if (waves && !animTex) animTex = fastTextures(W, H, 1);
-    const f = waves ? animTex : fastTex, view = f.color.createView();
-    drawScene(enc, frame, { pipes: pipesOne, color: view, depth: f.depth.createView(), oit: f.oit, ms: false, out: view, size: [f.w, f.h], depthTex: f.depth }, query && query.set);
+    const f = waves ? animTex : fastTex, view = f.colorView;
+    drawScene(enc, frame, { pipes: pipesOne, color: view, depth: f.depthView, depthOnlyView: f.depthOnlyView, oit: f.oit, ms: false, out: view, size: [f.w, f.h], depthTex: f.depth }, query && query.set);
     // 光芒を足し（足した画面は光芒の側のテクスチャ）、にじみを足しながら（なければそのまま）画面に引き伸ばす
     const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
     const base = looks.apply(enc, f.color, f.depth, false, f.w, f.h, screenU(frame, f.w, f.h), f.color, look, light);
     const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
     if (useBloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-    else blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), screen);
+    else blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src === f.color ? f.colorView : src.createView(), screen);
   } else {
-    const target = sceneTex ? sceneTex.createView() : screen;
-    drawScene(enc, frame, { pipes: pipesMain, color: ms ? ms.createView() : target, resolve: ms ? target : undefined,
-      depth: depthTex.createView(), oit: oitMain, ms: SAMPLES > 1 && !!ms, out: target, size: [W, H], depthTex }, query && query.set);
+    const target = sceneView || screen;
+    drawScene(enc, frame, { pipes: pipesMain, color: ms ? msaaView : target, resolve: ms ? target : undefined,
+      depth: depthView, depthOnlyView, oit: oitMain, ms: SAMPLES > 1 && !!ms, out: target, size: [W, H], depthTex }, query && query.set);
     if (sceneTex) {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
       const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
@@ -2898,7 +2917,7 @@ function render() {
         else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
       }
       if (useBloom) bloom.apply(enc, src, screen, W, H, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-      else if (src) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), screen);
+      else if (src) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src === sceneTex ? sceneView : src.createView(), screen);
     }
   }
   const picking = pickReq && !pickBusy && canPick;
