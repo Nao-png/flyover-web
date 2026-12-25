@@ -78,7 +78,7 @@ def free_port():
 
 def start_server(root, cache):
     port = free_port()
-    proc = subprocess.Popen([sys.executable, os.path.join(root, "scripts", "earth.py"), str(port), "--r3d", "--cache", cache],
+    proc = subprocess.Popen([sys.executable, os.path.join(root, "scripts", "earth.py"), str(port), "--r3d", "--cache", cache, "--cache-limit", "0"],
                             cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):
         try:

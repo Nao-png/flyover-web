@@ -306,6 +306,8 @@ addEventListener('keydown', e => {
     case 'o': set2D(!GE.mode2D); break;
     case 'g': if (GE.atmosphere && !GE.appleOnly) setLook(GE.look() === 'apple' ? 'google' : 'apple'); break;
     case 'c': if (GE.cloudsAvailable) setClouds(!GE.clouds()); break;
+    case 'f': if (GE.dofAvailable) GE.setDof(GE.dof() > 0 ? 0 : 1); break;     // 被写界深度を入れる・切る
+    case 'v': if (GE.traffic && GE.traffic.on) { GE.traffic.toggle(); GE.redraw(); } break;   // 走る車と電車を出す・消す（takaoka.html）
     case 'p': screenshot(e.shiftKey ? '4k' : 'screen'); break;
     case ' ': e.preventDefault(); stopAll(); held.clear(); break;
   }

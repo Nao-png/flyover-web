@@ -42,11 +42,13 @@ Then open one of these in the browser:
 |---|---|
 | http://localhost:8000/gpu.html | **WebGPU version** (recommended). Lighter, and decodes the new Flyover's HEVC photos with the GPU's video hardware |
 | http://localhost:8000/gpu-apple.html | The WebGPU version's apple-only page. Apple Maps' colors only, without clouds; it does not load the files for the atmosphere look, clouds, `?light=` (morning, evening, night view and so on) or `?season=` |
+| http://localhost:8000/takaoka.html | A page just for Takaoka: the WebGPU version plus cars driving along the roads (OpenStreetMap) and the Man'yō line Aitram, the KiHa 40 on the Himi and Jōhana lines the Ainokaze Toyama Railway 521 series and the Hokuriku Shinkansen E7 series. The trains, the passenger and kei cars, the truck and the buses (Kaetsunō Bus) are cut out of vehicles standing in the photo 3D, such as in depots and car parks (the V key shows or hides them) |
 | http://localhost:8000/ | CesiumJS version (WebGL), for browsers without WebGPU |
 
 - With `--r3d`, the new Flyover is used wherever it exists, and the old one only where it does not. Without it, only the old Flyover is shown
 - To use another port, run e.g. `python scripts/earth.py 8080 --r3d`
 - Data is fetched from Apple as you view it. Places you have seen are saved in `cache/`, so they load faster the second time
+- `cache/` is kept to 30 GB. When it grows past that, the files unused for longest are deleted when the server starts and every 30 minutes. Change the limit with e.g. `--cache-limit 50` (GB; `0` for no limit)
 
 ## Globe viewer
 
@@ -77,8 +79,10 @@ Hold Alt while moving to move slowly.
 | `?light=morning`, `evening`, `cloudy`, `night`, `dusk` | Removes the shadows from the photos and lights them as morning, evening, cloudy, night or dusk (with `--r3d`). With `night` and `dusk`, the WebGPU viewer lights the windows (`?windows=0.3` and so on sets how many, `?bloom=0` turns off the glow, `?time=2` and so on sets the time (0–24, default 21, 18 at dusk), `?traffic=0` stops the car lights, `?reflect=0` turns off reflections on water, `?reflectLight=0.3` and so on sets how strongly lights are reflected (default 0.6; without `?hdr=0` the lights are already brighter, so it acts at 0.35 times that), `?gi=0` turns off city-light bounce, `?volfog=0` turns off the 3D haze, `?sprites=0` turns off point-light glints (each takes a strength multiplier), `?cityCloud=0.2` and so on sets how strongly city lights light the clouds). With `dusk`, `?dusk=-6` and so on sets the sun's height (default -4°; the lower, the more lights are on) |
 | `?sun=200,10` | Puts the sun at any azimuth and height (degrees). The light's color and strength come from the atmosphere (with `--r3d`) |
 | `?clouds=0.4` | Cloud amount in the sky (0–1, default 0.3; WebGPU viewer; ported from the clouds of [takram's three-geospatial](https://github.com/takram-design-engineering/three-geospatial); clouds cast shadows on the ground, with haze and light shafts). `?clouds=0` removes the cloud system. The cloud button (C key) shows or hides them |
+| `?cloudstyle=takram` | Returns the clouds to the earlier look (takram's default values; WebGPU viewer). The default is a look closer to cumulus, bright where the sun hits with shadows between the billows (values chosen with the ideas in the README of [Cloud Lab](https://github.com/lovisdotio/cloud-lab) as a guide; no code used) |
 | `?look=apple`, `?look=google` | The look (same as the G key) |
 | `?godrays=0` | Turns off the screen-space light shafts (WebGPU viewer; default 0.35, `?godrays=1` and so on for stronger; not used at night) |
+| `?dof=1` | Depth of field (blurs what is out of focus; WebGPU viewer; `?dof=2` and so on for stronger, `?focus=300` sets the focus distance in metres, otherwise it focuses on the centre of the screen; the F key also turns it on and off) |
 | `?hazeTop=0.8` | Top of the haze layer in km (WebGPU viewer; by default 0.4–1.5 km from the sun's height; `?hazeTop=0` for the old shape) |
 | `?shadows=0` | Turns off building shadows (WebGPU viewer; with `?light=morning`, `evening` or `?sun=`, buildings cast shadows from the current sun) |
 | `?phase=0` | Uses the old scattering shape instead of haze that glows strongly around the sun (WebGPU viewer) |

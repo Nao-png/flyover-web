@@ -9,7 +9,7 @@
 function gpuRenderWGSL(o) {
 const { RAD, norm, ecef } = GM;
 const { light, NIGHT, NIGHTLIKE, DUSK_K, WATER, SHADOWS, SHADOW_N, WINDOWS_ON, NIGHT_T, HDR, HDR_NIGHT, ATMO, HAZE_LOBES, season,
-  CLIPD, DAY_LOOK, CLOUDS, WAVE_WIND, num } = o;
+  CLIPD, DAY_LOOK, CLOUDS, WAVE_WIND, num, CLOUD_STYLE = '' } = o;
 const f4 = x => x.toFixed(5);
 const v3w = a => `vec3f(${a.map(f4).join(', ')})`;
 // かすみの表（aerialAt を頂点ごとに計算すると、頂点が数百万あって重い。GPU で 17 ms ほど）。画面の向き 32 x 32 と、
@@ -30,7 +30,7 @@ const { sky: NIGHT_SKY_WGSL, tower: TOWER_WGSL, grade: NIGHT_GRADE_WGSL, landmar
         add: 'fn nightAdd(c: vec3f, photo: vec3f, gloss: f32, n: vec3f, rel: vec3f, hg: f32, road: vec4f, area: vec4f, local: vec3f, hasRoad: bool) -> vec3f { return c; }' };
 // 雲なしのときは、雲の影もかすみも雲のないもの
 const NO_CLOUD_WGSL = 'fn cloudShadow(rel: vec3f) -> f32 { return 1.0; }\nfn cloudAerial(rel: vec3f) -> Aer { return aerialAt(rel); }\n';
-const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light) : { fns: NO_CLOUD_WGSL, sky: '' };
+const CLOUD = CLOUDS > 0 ? gpuCloudWGSL(CLOUDS, HDR, !light, CLOUD_STYLE) : { fns: NO_CLOUD_WGSL, sky: '' };
 const ATMO_BASE_WGSL = (() => {
   let s = (NIGHT_GRADE_WGSL + TOWER_WGSL + gpuAtmoWGSL(ATMO.haze, HAZE_LOBES) + gpuLookWGSL(ATMO.aces) + CLOUD.fns)
     .replace('var L = rr.l;', 'var L = rr.l;' + NIGHT_SKY_WGSL)
@@ -49,7 +49,8 @@ const ATMO_BASE_WGSL = (() => {
       .replace('  if (fr.cam0.w < 1.5) { return c; }\n  return pow(tone(untone(pow(c, vec3f(2.2))) * t + s), vec3f(1.0 / 2.2));',
         `  let h = ${HDR_NIGHT ? 'toHdr(' : 'untone('}pow(max(c, vec3f(0.0)), vec3f(2.2)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));`)
       .replace('  if (fr.cam0.w < 1.5) { return pow(l, vec3f(1.0 / 2.2)); }\n  return pow(tone(untone(l) * t + s), vec3f(1.0 / 2.2));',
-        `  let h = ${HDR_NIGHT ? 'toHdr(' : 'untone('}max(l, vec3f(0.0)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));`)
+        // 線形の色（?light= の車など）も、光を当て直した建物と同じく litHdr で（gpu-day-look.js）
+        `  let h = ${HDR_NIGHT ? 'toHdr(' : light ? 'litHdr(' : 'untone('}max(l, vec3f(0.0)));\n  if (fr.cam0.w < 1.5) { return h; }\n  return max(h * t + s, vec3f(0.0));`)
       .replace('  if (fr.cam0.w < 0.5) { return vec4f(0.043, 0.102, 0.18, 1.0); }',
         '  if (fr.cam0.w < 0.5) { return vec4f(untone(pow(vec3f(0.043, 0.102, 0.18), vec3f(2.2))), 1.0); }')
       .replace('  return vec4f(pow(tone(L * bal * fr.balance.w), vec3f(1.0 / 2.2)), 1.0);',
@@ -385,7 +386,7 @@ fn normalOf(rel: vec3f) -> vec3f {
   ${light ? (NIGHTLIKE
     ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),base, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0 - waterMask);'
     : HDR
-      ? 'let landHdr = untone(max(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), vec3f(0.0)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);'
+      ? 'let landHdr = litHdr(max(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), vec3f(0.0)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);'
       : 'return vec4f(atmoApplyLin(waterLin(lightLin(base, meshLit(base, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);')
   : HDR
     ? 'let cs = cloudShade(base, sh.r, cloudShadow(i.rel));\n  let landHdr = untone(pow(max(cs, vec3f(0.0)), vec3f(2.2)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, base, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel)), i.at, i.as_), 1.0 - waterMask);'
@@ -408,7 +409,7 @@ fn normalOf(rel: vec3f) -> vec3f {
   ${light ? (NIGHTLIKE
     ? 'return vec4f(atmoApplyLin(nightAdd(waterLin(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis),rgb, sh.g, n, i.rel, groundHeight(i.local), road, area, i.local, u.p.w > 0.5), i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0 - waterMask);'
     : HDR
-      ? 'let landHdr = untone(max(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), vec3f(0.0)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);'
+      ? 'let landHdr = litHdr(max(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), vec3f(0.0)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);'
       : 'return vec4f(atmoApplyLin(waterLin(lightLin(rgb, meshLit(rgb, sh.r), n) * cloudShadeLin(sh.r, cloudShadow(i.rel)), rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel) * sunVis), i.at, i.as_), 1.0 - waterMask);')
   : HDR
     ? 'let cs = cloudShade(rgb, sh.r, cloudShadow(i.rel));\n  let landHdr = untone(pow(max(cs, vec3f(0.0)), vec3f(2.2)));\n  return vec4f(atmoApplyHdr(waterLin(landHdr, rgb, area, road, n, i.rel, i.local, fp, cloudShadow(i.rel)), i.at, i.as_), 1.0 - waterMask);'
@@ -419,7 +420,9 @@ fn normalOf(rel: vec3f) -> vec3f {
 // 透ける割合（1 - 不透明度 の積）を 0 番に、不透明度 x 重みの合計を 1 番にためて、最後に平均の色を重ねる。
 // 重みは Cesium（Apache-2.0）の czm_alphaWeight と同じ式。z は -1〜1 なので深さの項はほぼ 300 で、
 // ほぼ不透明度で重みをつけた平均になる。半精度でためるので 300 で割っておく（比なので結果は同じ）
-struct OitOut { @location(0) accum: vec4f, @location(1) reveal: f32 };
+// sdepth: 木（スプラット）の奥行き。濃さ a で重みをつけた -log2(奥行き) と a の和（被写界深度が、木のある所の距離に使う。
+// 木は奥行きを書かないので、なければ木の後ろの遠い山の距離でぼけた）
+struct OitOut { @location(0) accum: vec4f, @location(1) reveal: f32, @location(2) sdepth: vec2f };
 fn oitWeight(a: f32, fz: f32) -> f32 {
   let z = fz * 2.0 - 1.0;
   return (pow(a + 0.01, 4.0) + max(1e-2, min(3.0 * 1e3, 0.003 / (1e-5 + pow(abs(z) / 200.0, 4.0))))) / 300.0;
@@ -446,6 +449,7 @@ fn oitWeight(a: f32, fz: f32) -> f32 {
   var o: OitOut;
   o.accum = vec4f(rgb * a * w, a);
   o.reveal = a * w;
+  o.sdepth = vec2f(a * -log2(max(i.pos.z, 1e-30)), a);
   return o;
 }`;
 // 木（スプラット）をためたものを、不透明な絵の上に重ねる（Cesium の CompositeOITFS と同じ計算）
@@ -491,5 +495,5 @@ const EXT_WGSL = MIP_WGSL.replace('var tex: texture_2d<f32>', 'var tex: texture_
   .replace(/textureSample\(tex, samp, i\.uv\)/g, 'textureSampleBaseClampToEdge(tex, samp, i.uv)')
   .replace(/@fragment fn fs\(i: V\)[^\n]*\n/, '');
 
-return { LUT, CLOUD, ATMO_BASE_WGSL, AERIAL_CS, GLOBE_WGSL, WATER_WGSL, FLY_WGSL, OIT_WGSL, MIP_WGSL, EXT_WGSL };
+return { LUT, CLOUD, ATMO_BASE_WGSL, ATMO_WGSL, AERIAL_CS, GLOBE_WGSL, WATER_WGSL, FLY_WGSL, OIT_WGSL, MIP_WGSL, EXT_WGSL };
 }

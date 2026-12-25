@@ -2,6 +2,7 @@
 // 一度 GPU で圧縮した Y（bc4-r-unorm）と UV（bc5-rg-unorm）のミップマップ全段バイト列を
 // Origin Private File System（flyover-bc-v1/）に保存し、再訪問時は HEVC 展開・Y/UV 変換・
 // ミップマップ生成・BC 圧縮を丸ごとスキップして writeTexture 一発で GPU へ戻す。
+// 大きさの上限は MAX_BYTES。開いて少したったときと、上限の 1 割を書くたびに数え、超えていたら書いた時刻の古い順に 8 割まで消す。
 // OPFS が使えない環境や ?opfs=0 のときは何もしない（安全に既存の HEVC 展開へフォールバック）。
 'use strict';
 
@@ -9,10 +10,11 @@ function makeOpfsBcCache(enabled = true) {
   const MAGIC = 0x31594342; // 'BCY1'
   const DIR_NAME = 'flyover-bc-v1';
   const MAX_PENDING_WRITES = 32;   // 開いたときは 100 枚以上がまとめて届くので、8 では大半を書けなかった
-  const stats = { hits: 0, misses: 0, writes: 0, enabled: false };
+  const MAX_BYTES = 4 * 2 ** 30, KEEP = 0.8;
+  const stats = { hits: 0, misses: 0, writes: 0, enabled: false, bytes: null, removed: 0 };
 
   let dirP = null;
-  let pendingWrites = 0;
+  let pendingWrites = 0, written = 0, pruning = false;
 
   if (enabled && typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.getDirectory === 'function') {
     stats.enabled = true;
@@ -76,6 +78,8 @@ function makeOpfsBcCache(enabled = true) {
         await wr.write(out);
         await wr.close();
         stats.writes++;
+        written += total;
+        if (written > MAX_BYTES * 0.1) prune();
       } catch (_) {
         /* 書き込み失敗は無視して次回の通常展開に任せる */
       } finally {
@@ -84,7 +88,38 @@ function makeOpfsBcCache(enabled = true) {
     })();
   }
 
-  return { get, put, stats: () => ({ ...stats }) };
+  async function prune(max = MAX_BYTES) {
+    if (!dirP || pruning) return;
+    pruning = true; written = 0;
+    try {
+      const dir = await dirP;
+      if (!dir) return;
+      const files = [];
+      let sum = 0;
+      for await (const [name, fh] of dir.entries()) {
+        if (fh.kind !== 'file') continue;
+        try {
+          const f = await fh.getFile();
+          files.push([f.lastModified, f.size, name]); sum += f.size;
+        } catch (_) { /* 書いている途中のもの */ }
+      }
+      if (sum > max) {
+        files.sort((a, b) => a[0] - b[0]);
+        for (const [, size, name] of files) {
+          if (sum <= max * KEEP) break;
+          try { await dir.removeEntry(name); sum -= size; stats.removed++; } catch (_) { /* 使っている途中のもの */ }
+        }
+      }
+      stats.bytes = sum;
+    } catch (_) {
+      /* 数えられなければ次の回に任せる */
+    } finally {
+      pruning = false;
+    }
+  }
+  if (dirP) setTimeout(prune, 20000);   // 開いた直後の読み込みとぶつからないよう
+
+  return { get, put, prune, stats: () => ({ ...stats }) };
 }
 
 if (typeof module !== 'undefined') module.exports = { makeOpfsBcCache };

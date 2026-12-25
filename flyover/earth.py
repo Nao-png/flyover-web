@@ -19,6 +19,7 @@
 新しい Flyover（style 98、flyover/r3d.py）を使い、そのタイルがないか読めないときは C3M にする。
 """
 import asyncio
+import hashlib
 import http.server
 import json
 import mimetypes
@@ -35,7 +36,7 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from . import c3m, glb, huffman, osm, r3d
+from . import c3m, cache, carve, glb, huffman, osm, r3d
 from .client import Client
 from .terrain import DROP, Geoid, Terrain
 
@@ -240,8 +241,9 @@ class Earth:
         t0 = time.perf_counter()
         with self._lock(("glb", z, x, y, hevc, night)):
             timing["wait"] = (time.perf_counter() - t0) * 1000
-            if os.path.exists(path) and not self.client.nocache:
-                return open(path, "rb").read() or None
+            b = None if self.client.nocache else cache.read(path)
+            if b is not None:
+                return b or None
             t0 = time.perf_counter()
             out = None
             if self.r3d and z >= R3D_MIN_ZOOM:
@@ -296,9 +298,8 @@ class Earth:
         path = os.path.join(d, f"{x}_{y}.bin")
         t0 = time.perf_counter()
         with self._lock(("shade", z, x, y, night)):
-            if os.path.exists(path) and not self.client.nocache:
-                block = open(path, "rb").read()
-            else:
+            block = None if self.client.nocache else cache.read(path)
+            if block is None:
                 block = self.cpu.submit(shade_block, raws, night).result()
                 os.makedirs(d, exist_ok=True)
                 tmp = f"{path}.{threading.get_ident()}.tmp"
@@ -318,11 +319,13 @@ class Earth:
         if not zmin <= z <= 20:
             return None
         path = os.path.join(self.cache_dir, "osm", name, str(z), f"{x}_{y}.png")
-        if os.path.exists(path):
-            return open(path, "rb").read()
+        b = cache.read(path)
+        if b is not None:
+            return b
         with self._lock(("night", kind, z, x, y)):          # 同じ画像を同時に頼まれても 1 回だけ作る
-            if os.path.exists(path):
-                return open(path, "rb").read()
+            b = cache.read(path)
+            if b is not None:
+                return b
             with self._lock(("osm",)):
                 if self.osm is None:
                     self.osm = osm.OSM(self.cache_dir)
@@ -333,6 +336,53 @@ class Earth:
             open(tmp, "wb").write(out)
             os.replace(tmp, path)
             return out
+
+    def ways(self, x, y):
+        """車と電車を走らせる道路と線路（osm.ways。ズーム 14 のタイル x, y）の JSON。cache/osm/ways/ に置く"""
+        path = os.path.join(self.cache_dir, "osm", "ways", f"{x}_{y}.json")
+        b = cache.read(path)
+        if b is not None:
+            return b
+        with self._lock(("osm",)):
+            if self.osm is None:
+                self.osm = osm.OSM(self.cache_dir)
+        out = json.dumps(osm.ways(self.osm.tile(x, y), x, y), separators=(",", ":")).encode()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        open(tmp, "wb").write(out)
+        os.replace(tmp, path)
+        return out
+
+    def carve(self, q):
+        """写真の 3D から切り出した電車（carve.carve。q は URL の値: a・b「緯度,経度」、L・W・H、keep・end・side・trim・z0・roof・bottom・nose・shift、mirror・half・fit、fill「z0,z1」、parts「名前:x0,x1,z0,z1;…」）。
+        切り出せなければ None。cache/carve/ に置く（Apple の版ごと）"""
+        if not self.r3d:
+            return None
+        keys = ("a", "b", "L", "W", "H", "keep", "end", "side", "trim", "mirror", "half", "fill", "parts", "z0", "roof", "bottom", "fit", "nose", "shift")
+        name = "&".join(f"{k}={q[k]}" for k in keys if q.get(k))
+        v = self.client.r3d_source()[1]
+        path = os.path.join(self.cache_dir, "carve", f"{v}_{carve.VERSION}_{hashlib.sha1(name.encode()).hexdigest()[:16]}.bin")
+        b = cache.read(path)
+        if b is not None:
+            return b or None
+        ll = lambda s: tuple(map(float, s.split(",")))
+        kw = {k: float(q[k]) for k in ("L", "W", "H", "trim", "z0", "roof", "bottom", "nose", "shift") if q.get(k)}
+        kw.update({k: q[k] for k in ("keep", "end", "side") if q.get(k)})
+        if q.get("fill"):
+            kw["fill"] = tuple(float(x) for x in q["fill"].split(","))
+        if q.get("parts"):     # 「名前:x0,x1,z0,z1;名前:…」
+            kw["parts"] = {n: tuple(float(x) for x in v.split(",")) for n, v in (it.split(":") for it in q["parts"].split(";"))}
+        with self._lock(("carve", name)):
+            b = cache.read(path)             # 待つ間にほかの要求が作った
+            if b is not None:
+                return b or None
+            out = carve.carve(self.client, ll(q["a"]), ll(q["b"]), half=q.get("half") == "1",
+                              mirror=q.get("mirror") == "1", fit=q.get("fit") == "1", **kw) or b""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        open(tmp, "wb").write(out)
+        os.replace(tmp, path)
+        return out or None
 
     def captured(self, z, x, y):
         """新しい Flyover の写真を撮った時刻（Unix 時刻）。なければ None。時刻はズーム 20 のタイルにしか
@@ -370,6 +420,7 @@ ROUTES = [
     (re.compile(r"/api/terrain/(\d+)/(\d+)/(\d+)\.bin"), "terrain"),
     (re.compile(r"/api/captured/(\d+)/(\d+)/(\d+)"), "captured"),
     (re.compile(r"/api/(roads|areas|lights|roaddir)/(\d+)/(\d+)/(\d+)\.png"), "night"),
+    (re.compile(r"/api/ways/(\d+)/(\d+)\.json"), "ways"),
 ]
 
 
@@ -426,6 +477,9 @@ def handler(earth):
                 if query.get("reset") == ["1"]:
                     net.reset_stats()
                 return self.send(200, json.dumps(net.stats_summary()).encode(), "application/json", cache=False)
+            if path == "/api/carve.bin":         # 写真の 3D から切り出した電車（高岡専用のビューア）
+                out = earth.carve({k: v[0] for k, v in query.items()})
+                return self.send(200 if out else 204, out or b"", cache=False)
             if path == "/api/search":
                 res = earth.search(query.get("q", [""])[0])
                 return self.send(200, json.dumps(res, ensure_ascii=False).encode(),
@@ -434,6 +488,9 @@ def handler(earth):
                 m = rx.fullmatch(path)
                 if not m:
                     continue
+                if kind == "ways":
+                    out = earth.ways(*map(int, m.groups()))
+                    return self.send(200, out, "application/json")
                 if kind == "night":
                     out = earth.night_image(m.group(1), *map(int, m.groups()[1:]))
                     return self.send(200, out, "image/png") if out else self.send(404)
@@ -488,8 +545,9 @@ class Server(http.server.ThreadingHTTPServer):
 TILE_HOSTS = [f"127.0.0.{i}" for i in range(2, 18)]
 
 
-def serve(port=8000, cache_dir="cache", host="127.0.0.1", r3d=False):
+def serve(port=8000, cache_dir="cache", host="127.0.0.1", r3d=False, cache_limit=cache.LIMIT_GB):
     earth = Earth(cache_dir, r3d=r3d)
+    cache.watch(cache_dir, cache_limit)
     make = handler(earth)
     for extra in TILE_HOSTS:
         try:

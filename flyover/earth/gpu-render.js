@@ -150,9 +150,11 @@ let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } c
 // 止める。
 const WAVE_WIND = num('wind', 3), WAVE_ANIM_PARAM = params.get('waveAnim');
 const waveAnim = () => WATER && (WAVE_ANIM_PARAM === '1' || (WAVE_ANIM_PARAM !== '0' && look === 'google' && !!light));
-const { LUT, CLOUD, ATMO_BASE_WGSL, AERIAL_CS, GLOBE_WGSL, WATER_WGSL, FLY_WGSL, OIT_WGSL, MIP_WGSL, EXT_WGSL } = gpuRenderWGSL({
+const { LUT, CLOUD, ATMO_BASE_WGSL, ATMO_WGSL, AERIAL_CS, GLOBE_WGSL, WATER_WGSL, FLY_WGSL, OIT_WGSL, MIP_WGSL, EXT_WGSL } = gpuRenderWGSL({
   light, NIGHT, NIGHTLIKE, DUSK_K, WATER, SHADOWS, SHADOW_N, WINDOWS_ON, NIGHT_T, HDR, HDR_NIGHT, ATMO, HAZE_LOBES, season,
-  CLIPD, DAY_LOOK, CLOUDS, WAVE_WIND, num });
+  CLIPD, DAY_LOOK, CLOUDS, WAVE_WIND, num,
+  // 雲の見た目（gpu-clouds.js）: ?cloudstyle=takram で前の見た目（apple の昼も新しい見た目）
+  CLOUD_STYLE: params.get('cloudstyle') || '' });
 
 // ---------------------------------------------------------------- パイプライン
 
@@ -435,7 +437,8 @@ async function makePipes(samples) {
         { arrayStride: 4, attributes: [{ shaderLocation: 2, offset: 0, format: 'unorm8x2' }] }] },
       fragment: { module: flyModule, entryPoint: 'fsSplat', targets: [
         { format: 'rgba16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' } } },
-        { format: 'r16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } }] },
+        { format: 'r16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } },
+        { format: 'rg16float', blend: { color: { srcFactor: 'one', dstFactor: 'one' }, alpha: { srcFactor: 'one', dstFactor: 'one' } } }] },
       primitive: { topology: 'triangle-list', cullMode: 'none' }, depthStencil: depth(false, 'greater'), multisample: ms }),
     depthOnly,
   ]);
@@ -501,6 +504,14 @@ ${CLIPD ? '' : `// 4 分の 1 の切り出し（FLY_WGSL の clipped と同じ�
     primitive: { topology: 'triangle-list', cullMode: 'none' },
     depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'less' } });
 })();
+// 地図の置き方 w から、今のカメラを原点にした位置で引く行列を作る
+function sunShadowM(w) {
+  const { lx, ly, s, R, cx, cy, zr, zTop } = w;
+  const m = new Float32Array(16);
+  for (let c = 0; c < 3; c++) { m[c * 4] = lx[c] / R; m[c * 4 + 1] = ly[c] / R; m[c * 4 + 2] = -s[c] / zr; }
+  m[12] = (dot(cam.pos, lx) - cx) / R; m[13] = (dot(cam.pos, ly) - cy) / R; m[14] = (zTop - dot(cam.pos, s) + 0.5) / zr; m[15] = 1;
+  return m;
+}
 // 影の地図の行列（カメラを原点にした位置から。x・y は -1〜1、深さは太陽に近いほど 0）を決める。fly: 描くタイル
 function sunShadowFit(fly, nf, fast = false) {
   if (!SHADOWS || !nf) { sunShadow.m = null; return; }
@@ -508,7 +519,9 @@ function sunShadowFit(fly, nf, fast = false) {
   if (fast && sunShadow._lastM && sunShadow._lastSun === atmoSun[0] + ',' + atmoSun[1] && sunShadow._lastCam) {
     const dx = cam.pos[0] - sunShadow._lastCam[0], dy = cam.pos[1] - sunShadow._lastCam[1], dz = cam.pos[2] - sunShadow._lastCam[2];
     if (dx * dx + dy * dy + dz * dz < (sunShadow._lastR * 0.2) ** 2) {
-      sunShadow.m = sunShadow._lastM;
+      // 行列はカメラを原点にした位置から引くので、前の行列をそのまま使うと、カメラの動いた分だけ影の地図を引く所がずれる
+      // （ズームで数百 m ずれ、街じゅうが影に入って一瞬暗くなった）。地図はそのままで、行列の平行移動だけ今のカメラで作り直す
+      sunShadow.m = sunShadowM(sunShadow._w);
       sunShadow.texel = sunShadow._lastTexel;
       return;
     }
@@ -535,27 +548,26 @@ function sunShadowFit(fly, nf, fast = false) {
     zmin = Math.min(zmin, z - b.r); zmax = Math.max(zmax, z + b.r);
   }
   if (!(zmax > zmin)) return;
-  const zr = zmax - zmin + 1, ox = dot(cam.pos, lx) - cx, oy = dot(cam.pos, ly) - cy;
-  const m = new Float32Array(16);
-  for (let c = 0; c < 3; c++) { m[c * 4] = lx[c] / R; m[c * 4 + 1] = ly[c] / R; m[c * 4 + 2] = -s[c] / zr; }
-  m[12] = ox / R; m[13] = oy / R; m[14] = (zmax + 0.5) / zr; m[15] = 1;
+  // 地図の置き方（地球に固定した値。zTop: 太陽の向きにいちばん手前の深さ。カメラからの深さ + カメラの深さ）
+  const w = { lx, ly, s, R, cx, cy, zr: zmax - zmin + 1, zTop: zmax + dot(cam.pos, s) };
+  const m = sunShadowM(w);
   sunShadow.m = m; sunShadow.texel = texel;
-  sunShadow._lastM = m; sunShadow._lastTexel = texel; sunShadow._lastR = R;
+  sunShadow._w = w; sunShadow._lastM = m; sunShadow._lastTexel = texel; sunShadow._lastR = R;
   sunShadow._lastSun = atmoSun[0] + ',' + atmoSun[1];
   sunShadow._lastCam = cam.pos.slice();
 }
 // 影の地図を描く（行列と描くタイルが前と同じなら描かない）。n: 地面のタイルの数（一様な値の並びで建物はその後ろ）
 function sunShadowDraw(enc, fly, n, nf, ts) {
   if (!sunShadowPipe || !sunShadow.m) return false;
-  let same = sunShadow._m && sunShadow._nf === nf;
-  if (same) for (let i = 0; i < 16; i++) if (sunShadow._m[i] !== sunShadow.m[i]) { same = false; break; }
+  // 地図の置き方（地球に固定した値）が前と同じなら描き直さない（カメラが動くと行列の平行移動は変わるが、地図の中身は同じ）
+  const w = sunShadow._w, wk = [w.R, w.cx, w.cy, w.zr, w.zTop, ...w.s].join();
+  let same = sunShadow._wk === wk && sunShadow._nf === nf;
   if (same && sunShadow._tk) for (let j = 0; j < nf; j++) {
     const o = j * 3;
     if (sunShadow._tk[o] !== fly[j].t.key || sunShadow._tk[o + 1] !== fly[j].mask || sunShadow._tk[o + 2] !== fly[j].t.model.prims.length) { same = false; break; }
   }
   if (same) return false;
-  if (!sunShadow._m) sunShadow._m = new Float32Array(16);
-  sunShadow._m.set(sunShadow.m); sunShadow._nf = nf;
+  sunShadow._wk = wk; sunShadow._nf = nf;
   if (!sunShadow._tk || sunShadow._tk.length < nf * 3) sunShadow._tk = new Array(nf * 3);
   for (let j = 0; j < nf; j++) { const o = j * 3; sunShadow._tk[o] = fly[j].t.key; sunShadow._tk[o + 1] = fly[j].mask; sunShadow._tk[o + 2] = fly[j].t.model.prims.length; }
   device.queue.writeBuffer(sunShadowVP, 0, sunShadow.m);
@@ -794,6 +806,9 @@ const FL = await makeFlyover(device, { cfg, params, cam, fovy, hostBase, geoid, 
   LOAD_CENTER, flyLayout, linear, repeat, uniformBuffer, waveView, waveSampler, TX, GR,
   redraw: () => { dirty = true; }, restale: () => { selStale = true; }, changed: () => { selStale = dirty = true; },
   isStill: now => now - movedAt >= STILL_MS, frameMs: () => cpuMs });
+// 走る車と電車（gpu-traffic.js。高岡専用のビューア takaoka.html のように、ページが読み込んだときだけ）
+const TF = typeof makeTraffic === 'function' ? makeTraffic(device, { params, cam, hostBase, FL, heightAt, ATMO_WGSL, frameLayout,
+  SCENE_FMT, DEPTH, SAMPLES, NIGHT, NIGHTLIKE, DUSK_K, HDR, fovy }) : null;
 const { RAW, hevcStat, flySphere, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads } = FL;
 
 // ---------------------------------------------------------------- 描く
@@ -960,7 +975,7 @@ function prepare(W, H, cssH, force = false, fast = false) {
       if (!bundle) {
         const isMs = pipes === pipesMain && SAMPLES > 1;
         const desc = splats && !opaque
-          ? { colorFormats: ['rgba16float', 'r16float'], depthStencilFormat: DEPTH, depthReadOnly: true, stencilReadOnly: true, sampleCount: isMs ? SAMPLES : 1 }
+          ? { colorFormats: ['rgba16float', 'r16float', 'rg16float'], depthStencilFormat: DEPTH, depthReadOnly: true, stencilReadOnly: true, sampleCount: isMs ? SAMPLES : 1 }
           : { colorFormats: [SCENE_FMT], depthStencilFormat: DEPTH, sampleCount: isMs ? SAMPLES : 1 };
         const enc = device.createRenderBundleEncoder(desc);
         recordGeom(enc, pipes, group, opaque, splats);
@@ -990,6 +1005,12 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 // 描き続けると、東京タワーのまわりの夕方で 1 コマ 50 ms ほどかかり、GPU が休めなかった）。テクスチャは初めて使うときに作る
 let animTex = null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, HDR ? SCENE_FMT : format, HDR) : null;
+// 被写界深度（gpu-dof.js）: ?dof=1 などで強さ（最大のぼけの半径。1 で画面の高さの 1.2%）、?focus= でピントの距離 [m]（なければ
+// 画面の真ん中に合わせる）。F キーで入れる・切る
+const dofPass = typeof makeDof === 'function' ? makeDof(device, HDR ? SCENE_FMT : format, HDR) : null;
+let dofK = dofPass ? Math.max(num('dof', 0), 0) : 0;
+const DOF_FOCUS = Math.max(num('focus', 0), 0);
+const dofU = (near, oit) => ({ strength: dofK * 0.012, focus: DOF_FOCUS, near, splat: oit.sdepthView });
 // 夜景と、昼の google・?light= のときに画面に足す効果（gpu-look-passes.js: 光のにじみ、浮動小数点の画面を画面の色に戻す
 // パイプライン、夜景の間接光、水面の映り込み、3D の霧、点の明かりのきらめき）。読み込んでいなければ使わない
 const wavesWGSL = WATER_WGSL.slice(WATER_WGSL.indexOf('fn waterWaves('), WATER_WGSL.indexOf('// Beckmann'));
@@ -1034,7 +1055,7 @@ function resize() {
   if (animTex) { animTex.destroy(); animTex = null; }
   if (sceneTex) sceneTex.destroy();
   // にじみや明るさの曲線などを足すときは、いったんこの画像に描いてから画面に重ねる
-  sceneTex = HDR || godrays || looks.any ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
+  sceneTex = HDR || godrays || looks.any || dofK > 0 ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   sceneView = sceneTex ? sceneTex.createView() : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
   msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
@@ -1058,13 +1079,14 @@ function fastTextures(w0, h0, scale = MOVE_SCALE) {
 function oitTextures(w, h, samples) {
   const mk = (fmt, n) => device.createTexture({ size: [w, h], format: fmt, sampleCount: n,
     usage: GPUTextureUsage.RENDER_ATTACHMENT | (n === 1 ? GPUTextureUsage.TEXTURE_BINDING : 0) });
-  const o = { accum: mk('rgba16float', 1), reveal: mk('r16float', 1) };
-  if (samples > 1) { o.accumMS = mk('rgba16float', samples); o.revealMS = mk('r16float', samples); }
-  o.accumView = o.accum.createView(); o.revealView = o.reveal.createView();
-  if (samples > 1) { o.accumMSView = o.accumMS.createView(); o.revealMSView = o.revealMS.createView(); }
+  // sdepth: 木の奥行き（被写界深度が使う）
+  const o = { accum: mk('rgba16float', 1), reveal: mk('r16float', 1), sdepth: mk('rg16float', 1) };
+  if (samples > 1) { o.accumMS = mk('rgba16float', samples); o.revealMS = mk('r16float', samples); o.sdepthMS = mk('rg16float', samples); }
+  o.accumView = o.accum.createView(); o.revealView = o.reveal.createView(); o.sdepthView = o.sdepth.createView();
+  if (samples > 1) { o.accumMSView = o.accumMS.createView(); o.revealMSView = o.revealMS.createView(); o.sdepthMSView = o.sdepthMS.createView(); }
   o.bind = device.createBindGroup({ layout: oitPipe.getBindGroupLayout(0), entries: [
     { binding: 0, resource: o.accumView }, { binding: 1, resource: o.revealView }] });
-  o.destroy = () => [o.accum, o.reveal, o.accumMS, o.revealMS].forEach(t => t && t.destroy());
+  o.destroy = () => [o.accum, o.reveal, o.sdepth, o.accumMS, o.revealMS, o.sdepthMS].forEach(t => t && t.destroy());
   return o;
 }
 // 1 回分を描く: 空・地面・建物 → 木を重みつきでためる → 木を重ねる。
@@ -1125,6 +1147,7 @@ function drawScene(enc, frame, t, timestamps) {
     timestampWrites: tsBegin && !cloudsNow ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined,
   });
   frame.encode(p1, t.pipes, groupMain);
+  if (TF) TF.draw(p1, frame.vp, t.ms ? SAMPLES : 1, groupMain, t.size[1]);
   p1.end();
   let overView = null;
   if (cloudsNow && cloudOverNow) {
@@ -1151,6 +1174,8 @@ function drawScene(enc, frame, t, timestamps) {
       { view: ms ? o.accumMSView : o.accumView, resolveTarget: ms ? o.accumView : undefined,
         loadOp: 'clear', storeOp: ms ? 'discard' : 'store', clearValue: [0, 0, 0, 1] },
       { view: ms ? o.revealMSView : o.revealView, resolveTarget: ms ? o.revealView : undefined,
+        loadOp: 'clear', storeOp: ms ? 'discard' : 'store', clearValue: [0, 0, 0, 0] },
+      { view: ms ? o.sdepthMSView : o.sdepthView, resolveTarget: ms ? o.sdepthView : undefined,
         loadOp: 'clear', storeOp: ms ? 'discard' : 'store', clearValue: [0, 0, 0, 0] }],
     depthStencilAttachment: { view: t.depth, depthReadOnly: true, stencilReadOnly: true },
   });
@@ -1302,6 +1327,9 @@ function render() {
   const frame = prepare(W, H, canvas.clientHeight, false, fast);
   updateCityGlow();
   device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
+  // 車と電車を進める。車と電車だけが動いている間も、止まった画面と同じく MSAA で描く（1 倍で描くと、小さな灯火や車の縁が
+  // 画素の格子をまたぐたびにちらついた）
+  if (TF) TF.update(now);
   const waves = SAMPLES > 1 && !fast && waveAnim();     // 波だけが動いている（animTex に 1 倍で描く）
   drawMode = fast ? 'move' : waves ? 'waves' : 'still';
   if (fast) { clearTimeout(stillTimer); stillTimer = setTimeout(() => { dirty = true; }, STILL_MS + 10); }
@@ -1316,7 +1344,8 @@ function render() {
     // 光芒を足し（足した画面は光芒の側のテクスチャ）、にじみを足しながら（なければそのまま）画面に引き伸ばす
     const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
     const base = looks.apply(enc, f.color, f.depth, false, f.w, f.h, screenU(frame, f.w, f.h), f.color, look, light);
-    const src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
+    let src = (godrays && godrays.apply(enc, base, f.depth, false, f.w, f.h, sunR)) || base;
+    if (dofK > 0) src = dofPass.apply(enc, src, f.depth, false, f.w, f.h, dofU(frame.near, f.oit));
     if (useBloom) bloom.apply(enc, src, screen, f.w, f.h, BLOOM_THRESHOLD, BLOOM_STRENGTH);
     else blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src === f.color ? f.colorView : src.createView(), screen);
   } else {
@@ -1329,9 +1358,10 @@ function render() {
       // 夜景の間接光・水面の映り込み・3D の霧・点の明かりのきらめき
       let src = looks.apply(enc, sceneTex, depthTex, SAMPLES > 1, W, H, screenU(frame, W, H), sceneTex, look, light);
       if (godrays) {
-        if (HDR || useBloom) src = godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR) || src;
+        if (HDR || useBloom || dofK > 0) src = godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR) || src;
         else if (godrays.apply(enc, src, depthTex, SAMPLES > 1, W, H, sunR, screen)) src = null;
       }
+      if (dofK > 0) src = dofPass.apply(enc, src, depthTex, SAMPLES > 1, W, H, dofU(frame.near, oitMain));
       if (useBloom) bloom.apply(enc, src, screen, W, H, BLOOM_THRESHOLD, BLOOM_STRENGTH);
       else if (src) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src === sceneTex ? sceneView : src.createView(), screen);
     }
@@ -1370,7 +1400,7 @@ async function shot(SW, SH) {
   const color = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
   const depth = device.createTexture({ size: [SW, SH], format: DEPTH, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
   const dpr = devicePixelRatio || 1;
-  let oit = null, scene = null, chain = null, gchain = null, extra = null;
+  let oit = null, scene = null, chain = null, gchain = null, extra = null, dchain = null;
   const cssH = Math.min(SH / dpr, canvas.clientHeight * 2);
   shooting = { SW, SH, cssH };
   try {
@@ -1390,7 +1420,7 @@ async function shot(SW, SH) {
     device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
     const enc = device.createCommandEncoder();
     oit = oitTextures(SW, SH, 1);
-    if (HDR || godrays || looks.any) scene = device.createTexture({ size: [SW, SH], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+    if (HDR || godrays || looks.any || dofK > 0) scene = device.createTexture({ size: [SW, SH], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
     const view = (scene || color).createView();
     drawScene(enc, frame, { pipes: pipesOne, color: view, depth: depth.createView(), oit, ms: false, out: view, size: [SW, SH], depthTex: depth });
     if (scene) {
@@ -1399,11 +1429,12 @@ async function shot(SW, SH) {
       let src = extra.src;
       const sunR = godraySun(frame.vp);
       if (godrays) {
-        gchain = godrays.applyOnce(enc, src, depth, false, SW, SH, sunR, (HDR || useBloom) ? undefined : color.createView());
-        if (gchain && (HDR || useBloom)) src = gchain.out;
+        gchain = godrays.applyOnce(enc, src, depth, false, SW, SH, sunR, (HDR || useBloom || dofK > 0) ? undefined : color.createView());
+        if (gchain && (HDR || useBloom || dofK > 0)) src = gchain.out;
       }
+      if (dofK > 0) { const d = dofPass.applyOnce(enc, src, depth, false, SW, SH, dofU(frame.near, oit)); dchain = d.chain; src = d.out; }
       if (useBloom) chain = bloom.applyOnce(enc, src, color.createView(), SW, SH, BLOOM_THRESHOLD, BLOOM_STRENGTH);
-      else if (!gchain || HDR) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), color.createView());
+      else if (!gchain || HDR || dofK > 0) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src.createView(), color.createView());
     }
     const bpr = Math.ceil(SW * 4 / 256) * 256;
     const buf = device.createBuffer({ size: bpr * SH, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -1423,7 +1454,7 @@ async function shot(SW, SH) {
     c.getContext('2d').putImageData(img, 0, 0);
     return c;
   } finally {
-    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (extra) extra.chains.forEach(c => c.destroy());
+    color.destroy(); depth.destroy(); if (oit) oit.destroy(); if (scene) scene.destroy(); if (chain) chain.destroy(); if (gchain) gchain.destroy(); if (dchain) dchain.destroy(); if (extra) extra.chains.forEach(c => c.destroy());
     shooting = null; sel = null; dirty = true;
   }
 }
@@ -1474,11 +1505,14 @@ function tick(now) {
 }
 
 Object.assign(GE, {
-  cfg, cam, setView, fovy, geoid, heightAt, pickTerrain, pickAsync, canvas, rayAt,
+  cfg, cam, setView, fovy, geoid, heightAt, traffic: TF, pickTerrain, pickAsync, canvas, rayAt,
   lastPick: () => lastPick, readyLog: () => readyLog, flyLog: () => flyLog,
   // 調べる用: Flyover のタイルの状態ごとの数（読み込み中・失敗・空・載せた など）
   flyStates: () => { const n = {}; const walk = t => { n[t.state] = (n[t.state] || 0) + 1; if (t.kids) t.kids.forEach(walk); }; flyRoots.forEach(walk); return n; }, capturedOf, capturedKnown, z20Key, shot, rawMode: RAW,
   redraw: () => { dirty = true; }, rendered: () => rendered,
+  // 被写界深度: dof() で今の強さ（0 なら切ってある）、setDof(k) で強さを変える（0 で切る）
+  dofAvailable: !!dofPass, dof: () => dofK,
+  setDof: k => { if (!dofPass) return; const had = dofK > 0; dofK = Math.max(k, 0); if (!had && dofK > 0 && !sceneTex) W = 0; dirty = true; },
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
   look: () => look, appleOnly: APPLE_ONLY, setLook: name => {
@@ -1496,12 +1530,14 @@ Object.assign(GE, {
   atmosphere: ATMOSPHERE, mode2D: false,
   pending: () => GR.active + FL.flyActive + uploads.length + groundUploads.length, shooting: () => !!shooting,
   stats: () => ({ gpuMs, cpuMs, drawMode, atmo: atmoInfo, clouds: cloudInfo, season: { ...seasonStat }, hevcDecode: { ...hevcStat }, ...stats, groundTiles: GR.loadedCount, flyModels: FL.flyModels, flyActive: FL.flyActive, uploads: uploads.length, groundUploads: groundUploads.length, upSubmits: TX.upSubmits, active: GR.active,
-    memMB: { ground: mem.ground / 1048576, fly: mem.fly / 1048576 }, hevc: FL.hevc, bc: BC, opfs: opfsCache ? opfsCache.stats() : null }),
+    memMB: { ground: mem.ground / 1048576, fly: mem.fly / 1048576 }, hevc: FL.hevc, traffic: TF && TF.stats(), bc: BC, opfs: opfsCache ? opfsCache.stats() : null }),
 });
 // 夜景では車の光を動かすので、止まっていても 0.1 秒ごとに描き直す（?traffic=0 で止める）
 if (NIGHT && TRAFFIC) setInterval(() => { dirty = true; }, 100);
 // 水面の波を動かす（google のとき）。毎秒 20 コマ（波はゆっくりなので、30 コマと見分けにくく、GPU の時間が 3 分の 2 になる）
 if (WATER) setInterval(() => { if (waveAnim() && !document.hidden) dirty = true; }, 50);
+// 車と電車を動かす（近くに走っているものがあるときと、道路と線路を読んでいる間だけ、毎秒 30 コマ）
+if (TF && TF.on) setInterval(() => { if (!document.hidden && (TF.active || TF.pending)) dirty = true; }, 33);
 const pipesP = upReadyP.then(startPipes);
 requestAnimationFrame(tick);
 await pipesP;

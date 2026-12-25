@@ -17,6 +17,8 @@ import time
 
 import httpx
 
+from . import cache
+
 TILEJSON = "https://tiles.openfreemap.org/planet"
 # 夜の明るさ: NASA の Black Marble（2016 年、衛星 Suomi NPP の VIIRS。GIBS の地図タイル、ズーム 8 まで。登録は要らない）
 BLACK_MARBLE = ("https://gibs.earthdata.nasa.gov/wmts/epsg3857/best/VIIRS_Black_Marble/default/2016-01-01/"
@@ -209,14 +211,17 @@ class OSM:
         with self._lock:
             lock = self._locks.setdefault(path, threading.Lock())
         with lock:
-            if not os.path.exists(path):
+            b = cache.read(path)
+            if b is None:
                 r = self.http.get(url)
                 r.raise_for_status()
+                b = r.content
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 tmp = f"{path}.{threading.get_ident()}.tmp"
-                open(tmp, "wb").write(r.content)
+                with open(tmp, "wb") as fh:
+                    fh.write(b)
                 os.replace(tmp, path)
-            return open(path, "rb").read()
+            return b
 
     def night_light(self, z, x, y):
         """Flyover のタイル（z/x/y）の範囲の夜の明るさ（Black Marble）を SIZE px 四方の白黒の画像（0〜255）にする。
@@ -421,3 +426,87 @@ class OSM:
         out = io.BytesIO()
         img.save(out, "PNG", optimize=False, compress_level=1)
         return out.getvalue()
+
+
+# 車と電車を走らせる道（ways）: 車の走る道路の種類と、線路の種類（OpenMapTiles の transportation 層の class と subclass）
+CAR_ROADS = ("motorway", "trunk", "primary", "secondary", "tertiary", "minor")
+RAILS = ("rail", "light_rail", "narrow_gauge", "tram", "subway", "monorail")
+
+
+def _clip(line, ext):
+    """線をタイルの中（0〜ext の四角）で切る -> [(線, 始めを切ったか, 終わりを切ったか), ...]。ベクタータイルの線は
+    となりのタイルへ少しはみ出しているので、ここで切り、となりのタイルの線と端で継げるようにする（継ぐのはビューア）"""
+    out, cur = [], None
+    for (x0, y0), (x1, y1) in zip(line, line[1:]):
+        # Liang-Barsky
+        t0, t1, dx, dy = 0.0, 1.0, x1 - x0, y1 - y0
+        ok = True
+        for p, q in ((-dx, x0), (dx, ext - x0), (-dy, y0), (dy, ext - y0)):
+            if p == 0:
+                if q < 0:
+                    ok = False
+                    break
+            else:
+                r = q / p
+                if p < 0:
+                    t0 = max(t0, r)
+                else:
+                    t1 = min(t1, r)
+        if not ok or t0 > t1:
+            if cur:
+                out.append(cur)
+                cur = None
+            continue
+        a = (x0 + dx * t0, y0 + dy * t0)
+        b = (x0 + dx * t1, y0 + dy * t1)
+        if cur is None:
+            cur = [[a], t0 > 0, False]
+        cur[0].append(b)
+        if t1 < 1:
+            cur[2] = True
+            out.append(cur)
+            cur = None
+    if cur:
+        out.append(cur)
+    return [(pts, s, e) for pts, s, e in out if len(pts) >= 2]
+
+
+def ways(data, x, y):
+    """ズーム 14 のタイル（x, y）の、車の走る道路と線路（ビューアの gpu-traffic.js が車と電車を走らせる）。
+    roads: [種類, 一方通行（1 は線の向き、-1 は逆、0 は両方）, 橋か, トンネルか, 始めを切ったか, 終わりを切ったか, [緯度, 経度, ...]]、
+    rails: [種類, 側線などか（service）, 橋か, トンネルか, 始めを切ったか, 終わりを切ったか, [緯度, 経度, ...]]、
+    stops: [種類（station・halt・tram_stop）, 名前, 緯度, 経度]（駅と停留場。poi 層）、left: 車が左側を走るか。緯度経度は度で 7 桁"""
+    extent, fs = features(data, ("transportation", "poi"))
+    n = 2 ** ZOOM
+
+    def ll(p):
+        lon = (x + p[0] / extent) / n * 360 - 180
+        lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + p[1] / extent) / n))))
+        return [round(lat, 7), round(lon, 7)]
+
+    roads_out, rails_out, stops = [], [], []
+    for name, tags, typ, lines in fs:
+        if name == "poi":           # 駅と停留場（となりのタイルと重ならないよう、タイルの中の点だけ）
+            if tags.get("class") == "railway" and tags.get("subclass") in ("station", "halt", "tram_stop") and lines:
+                x0, y0 = lines[0][0]
+                if 0 <= x0 < extent and 0 <= y0 < extent:
+                    stops.append([tags["subclass"], tags.get("name") or ""] + ll((x0, y0)))
+            continue
+        if typ != 2:
+            continue
+        cls, sub = tags.get("class"), tags.get("subclass")
+        br, tu = tags.get("brunnel") == "bridge", tags.get("brunnel") == "tunnel"
+        if cls in CAR_ROADS:
+            ow = tags.get("oneway") or 0
+            kind = ("road", cls, int(ow))
+        elif cls in ("rail", "transit") and sub in RAILS:
+            kind = ("rail", sub, tags.get("service") or "")
+        else:
+            continue
+        for ln in lines:
+            for pts, s, e in _clip(ln, extent):
+                coords = [c for p in pts for c in ll(p)]
+                row = [kind[1], kind[2], br, tu, s, e, coords]
+                (roads_out if kind[0] == "road" else rails_out).append(row)
+    c = ll((extent / 2, extent / 2))
+    return {"roads": roads_out, "rails": rails_out, "stops": stops, "left": left_hand(c[0], c[1])}

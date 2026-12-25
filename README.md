@@ -42,11 +42,13 @@ python scripts/earth.py --r3d
 |---|---|
 | http://localhost:8000/gpu.html | **WebGPU 版**（おすすめ）。軽く、新しい Flyover の HEVC の写真を GPU の専用回路で展開します |
 | http://localhost:8000/gpu-apple.html | WebGPU 版の apple 専用のページ。Apple マップの色合いだけで雲も出さず、大気ありの色合い・雲・`?light=`（朝・夕方・夜景など）・`?season=` のためのファイルを読み込みません |
+| http://localhost:8000/takaoka.html | 高岡専用のページ。WebGPU 版に、道路と線路（OpenStreetMap）に沿って走る車と、万葉線のアイトラム・氷見線と城端線のキハ 40・あいの風とやま鉄道の 521 系・北陸新幹線の E7 系を足したもの。電車と、乗用車・軽自動車・トラック・バス（加越能バス）は、写真の 3D に止まっている車両（車両基地や駐車場の車）を切り出して使います（V キーで出す・消す） |
 | http://localhost:8000/ | CesiumJS 版（WebGL）。WebGPU が使えないブラウザ向け |
 
 - `--r3d` を付けると、新しい Flyover のある所はそれを使い、ない所だけ今までのもので表示します。付けなければ今までの Flyover だけです
 - ポートを変えるときは `python scripts/earth.py 8080 --r3d` のように指定します
 - データは見るたびに Apple から取得します。一度見た場所は `cache/` に保存されるので、2 回目からは速くなります
+- `cache/` は 30 GB までです。超えると、サーバーの起動時と 30 分ごとに、長く使っていないものから消します。上限は `--cache-limit 50`（GB）のように変えられます（`0` で上限なし）
 
 ## 地球儀ビューア
 
@@ -77,8 +79,10 @@ Alt キーを押しながら動かすと、ゆっくり動きます。
 | `?light=morning`、`evening`、`cloudy`、`night`、`dusk` | 写真の影を取り除き、朝・夕方・曇り・夜・夕暮れの光にする（`--r3d` のとき）。`night` と `dusk` は WebGPU 版で窓に明かりがつく（`?windows=0.3` などで明かりの数、`?bloom=0` で光のにじみなし、`?time=2` などで時刻（0〜24 時、既定 21 時、夕暮れは 18 時）、`?traffic=0` で車の光を止める、`?reflect=0` で水面の映り込みなし、`?reflectLight=0.3` などで映った明かりの強さ（既定 0.6。`?hdr=0` でない夜景は明かりがもともと明るいので、その 0.35 倍で効く）、`?gi=0` で街明かりの間接光なし、`?volfog=0` で 3D の霧なし、`?sprites=0` で点の光のきらめきなし（それぞれ数値で強さ）、`?cityCloud=0.2` などで雲を照らす街明かりの強さ）。`dusk` は `?dusk=-6` などで太陽の高さ（既定 -4°。沈むほど明かりがつく） |
 | `?sun=200,10` | 太陽を好きな方位・高さ（[°]）にする。光の色と強さは大気から求める（`--r3d` のとき） |
 | `?clouds=0.4` | 空の雲の量（0〜1、既定 0.3。WebGPU 版。[takram の three-geospatial](https://github.com/takram-design-engineering/three-geospatial) の雲を移したもの。地面に雲の影が落ち、霧と光芒もかかる）。`?clouds=0` で雲の仕組みごとなし。画面の雲のボタン（C キー）で出す・消すを切り替えられる |
+| `?cloudstyle=takram` | 雲を前の見た目（takram の既定の値）に戻す（WebGPU 版）。既定は、日の当たる所が明るく、もこもこの間に影が入る積雲に寄せた見た目（[Cloud Lab](https://github.com/lovisdotio/cloud-lab) の README の考え方を手がかりに選んだ値。コードは使っていない） |
 | `?look=apple`、`?look=google` | 色合い（G キーと同じ） |
 | `?godrays=0` | 画面の上の光芒をなくす（WebGPU 版。既定 0.35、`?godrays=1` などで強く。夜は使わない） |
+| `?dof=1` | 被写界深度（ピントの合っていない所をぼかす。WebGPU 版。`?dof=2` などで強く、`?focus=300` でピントの距離 [m]。なければ画面の真ん中に合わせる。F キーでも入れる・切る） |
 | `?hazeTop=0.8` | もやの層の上端 [km]（WebGPU 版。既定は太陽の高さで 0.4〜1.5 km。`?hazeTop=0` で前の形） |
 | `?shadows=0` | 建物の影を落とさない（WebGPU 版。`?light=morning`・`evening`・`?sun=` のとき、今の太陽で建物の影を落とす） |
 | `?phase=0` | 太陽のまわりで強く光るもやをやめて、前の散乱の形にする（WebGPU 版） |

@@ -396,6 +396,68 @@ function lowGround(t, g, bin, center, step) {
   if (params.get('gnd') === '0') return { low, grid: new Array(16).fill(low) };   // 比べる用: タイル全体で 1 つ
   return { low, grid: grid.map(x => Number.isFinite(x) ? x : low) };
 }
+// 車と電車（gpu-traffic.js。ページが TRAFFIC_CONFIG を決めたとき。takaoka.html）を置く地面の高さ: タイルを CARS_N x CARS_N の区画に分け、区画ごとに頂点の高さの
+// 低いほうから 1 割のところ（t.ground から上へ [m]）。写真に写った車や、道にかかる屋根の上に乗らないよう、まわり 3 x 3 の区画の
+// いちばん低い値にする（建物の屋根だけの区画が道の区画の高さを引き上げない）。頂点のない区画はとなりの値で埋める。
+// タイルを捨てても覚えておく（flyHeights。数が増えすぎたら古いものから捨てる）
+const CARS = typeof TRAFFIC_CONFIG !== 'undefined', CARS_N = 16, CARS_KEEP = 6000;
+const flyHeights = new Map();
+function fineGround(t, g, bin, center, step) {
+  const N = CARS_N, cells = Array.from({ length: N * N }, () => []), all = [];
+  const base = dot(sub(center, t.ground), t.up), off = sub(t.ground, center), W = t.width;
+  for (const p of g.meshes[0].primitives) {
+    if (g.materials[p.material].alphaMode === 'BLEND') continue;          // 木（スプラット）は使わない
+    const ac = g.accessors[p.attributes.POSITION], bv = g.bufferViews[ac.bufferView];
+    const v = new Int16Array(bin.buffer, bin.byteOffset + (bv.byteOffset || 0) + (ac.byteOffset || 0), ac.count * 4);
+    const every = Math.max(1, Math.floor(ac.count / 60000));
+    for (let i = 0; i < ac.count; i += every) {
+      const x = step * v[i * 4], y = step * v[i * 4 + 1], z = step * v[i * 4 + 2];
+      const h = base + x * t.up[0] + y * t.up[1] + z * t.up[2];
+      const dx = x - off[0], dy = y - off[1], dz = z - off[2];
+      const cu = Math.floor((0.5 + (dx * t.east[0] + dy * t.east[1] + dz * t.east[2]) / W) * N);
+      const cv = Math.floor((0.5 - (dx * t.north[0] + dy * t.north[1] + dz * t.north[2]) / W) * N);
+      if (cu >= 0 && cu < N && cv >= 0 && cv < N) { cells[cv * N + cu].push(h); all.push(h); }
+    }
+  }
+  if (all.length < 50) return null;
+  all.sort((a, b) => a - b);
+  const mid = all[all.length >> 1];                // 継ぎ目を隠す縁（真ん中より 30 m 以上低い頂点）は使わない
+  let grid = cells.map(c => {
+    const m = c.filter(h => h > mid - 30).sort((a, b) => a - b);
+    return m.length >= 3 ? m[Math.floor(m.length * 0.1)] : NaN;
+  });
+  const at = (r, c) => r >= 0 && r < N && c >= 0 && c < N ? grid[r * N + c] : NaN;
+  for (let pass = 0; pass < N && grid.some(Number.isNaN); pass++) {
+    grid = grid.map((h, k) => {
+      if (!Number.isNaN(h)) return h;
+      const r = Math.floor(k / N), c = k % N, nb = [at(r - 1, c), at(r + 1, c), at(r, c - 1), at(r, c + 1)].filter(x => !Number.isNaN(x));
+      return nb.length ? nb.reduce((a, b) => a + b) / nb.length : NaN;
+    });
+  }
+  const low = grid.map((h, k) => {
+    const r = Math.floor(k / N), c = k % N;
+    let m = h;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) { const x = at(r + dr, c + dc); if (x < m) m = x; }
+    return m;
+  });
+  if (low.some(Number.isNaN)) return null;
+  return { grid: Float32Array.from(low), ground: t.ground, east: t.east, north: t.north, up: t.up, width: W, z: t.z };
+}
+// 地面の高さ [m]（楕円体高）と、それを取ったタイルのズーム。覚えている Flyover のタイルのうち、いちばん細かいもので。なければ null
+function groundAt(lat, lon) {      // 度
+  for (let z = FLY.max; z >= FLY.min; z--) {
+    const n = 2 ** z, x = Math.floor((lon + 180) / 360 * n);
+    const y = Math.floor((1 - Math.asinh(Math.tan(lat * RAD)) / Math.PI) / 2 * n);
+    const g = flyHeights.get(z + '/' + x + '/' + y);
+    if (!g) continue;
+    const d = sub(ecef(lat * RAD, lon * RAD, 0), g.ground), N = CARS_N;
+    const u = clamp((0.5 + dot(d, g.east) / g.width) * N - 0.5, 0, N - 1), v = clamp((0.5 - dot(d, g.north) / g.width) * N - 0.5, 0, N - 1);
+    const c0 = Math.min(Math.floor(u), N - 2), r0 = Math.min(Math.floor(v), N - 2), fu = u - c0, fv = v - r0, G = g.grid;
+    const h0 = G[r0 * N + c0] * (1 - fu) + G[r0 * N + c0 + 1] * fu, h1 = G[(r0 + 1) * N + c0] * (1 - fu) + G[(r0 + 1) * N + c0 + 1] * fu;
+    return { h: h0 * (1 - fv) + h1 * fv, z };
+  }
+  return null;
+}
 // glb の形（flyover/glb.py の tile_glb）: 位置は int16 x 4（4 つ目は HEVC の材質の番号）で、ノードの translation（中心）と
 // scale（1 刻みの長さ）で戻す
 function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
@@ -480,6 +542,13 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
   t.model = { buf: gbuf, texs, prims, center, step, off: sub(t.ground, center), ground: NIGHT ? lowGround(t, g, bin, center, step) : { low: 0, grid: new Array(16).fill(0) },
     sea: WATER || NIGHT ? geoid(mercLat(t.y + 0.5, 2 ** t.z), (t.lonW + t.lonE) / 2) : 0,   // 水面の海抜用のジオイド高 [m]
     roads: !!roadTex };
+  if (CARS) {
+    const fg = fineGround(t, g, bin, center, step);
+    if (fg) {
+      flyHeights.delete(t.key); flyHeights.set(t.key, fg);
+      if (flyHeights.size > CARS_KEEP) flyHeights.delete(flyHeights.keys().next().value);
+    }
+  }
   t.state = 'ready'; flyModels++;
   t.usedAt = performance.now();
   if (tm && flyLog.length < 5000) { tm.ready = t.usedAt; flyLog.push(tm); }
@@ -607,7 +676,7 @@ function flyUploads() {
 }
 
 return {
-  RAW, hevcStat, flySphere, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads,
+  RAW, hevcStat, flySphere, groundAt, flyHeights, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads,
   get hevc() { return hevc; }, get flyActive() { return flyActive; }, get flyModels() { return flyModels; },
 };
 }

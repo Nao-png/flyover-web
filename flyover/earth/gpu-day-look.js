@@ -12,7 +12,15 @@
 // atmoApplyHdr: 浮動小数点の値 h に、かすみ（透けぐあい t と足す空気の光 s）をかける。大気がない（fr.cam0.w が 1 以下）ならそのまま。
 // atmoApplySrgb: 木の色（sRGB）用（夜景では使わない）。木は重ね合わせを前と同じ 0〜1 の値で平均したいので、かすみをかけたあと
 // 明るさの曲線をかけて 0〜1 に戻しておく（重ねたあとに dayOitUntoneWGSL で浮動小数点の値に戻す）
-const DAY_ATMO_HDR_WGSL = `fn atmoApplyHdr(h: vec3f, t: vec3f, s: vec3f) -> vec3f {
+// litHdr: ?light=（朝・夕方など）で光を当て直した線形の色を、浮動小数点の画面の明るさにする。光を当て直した色は画面の明るさ
+// （0〜1）で、明るさの曲線の逆（untone）で戻すと、0.8 までは画面に出す明るさがそのまま（?hdr=0 と同じ）だが、1 に近いほど
+// 急に大きくなる（0.9 で 1.8、0.95 で 2.9、0.999 で 7）。夕日の当たる白っぽい壁が 3〜7 倍に光り、にじみ（2.6 を超えた所）で
+// 街じゅうが白く光った。0.8 から上は、そこでの傾き（4.6）のまま真っすぐ延ばす（1 で 1.9、1.2 で 2.8。にじむのは 1.15 から上。
+// 夜景の toHdr と同じ組み立て）
+const DAY_ATMO_HDR_WGSL = `fn litHdr(l: vec3f) -> vec3f {
+  return untone(min(l, vec3f(0.8))) + max(l - 0.8, vec3f(0.0)) * 4.6;
+}
+fn atmoApplyHdr(h: vec3f, t: vec3f, s: vec3f) -> vec3f {
   if (fr.cam0.w < 1.5) { return max(h, vec3f(0.0)); }
   return max(h * t + s, vec3f(0.0));
 }

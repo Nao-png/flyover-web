@@ -44,7 +44,7 @@ except ImportError:
 import requests
 import requests.adapters
 
-from . import c3mm
+from . import cache, c3mm
 
 MANIFEST_URL = ("https://gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config?application=geod"
                 "&application_version=1&country_code=US&hardware=MacBookPro11,2&os=osx"
@@ -476,13 +476,15 @@ class Client:
         データのないタイルは .empty を置いて覚えておく。同じタイルを同時に頼まれたら 1 回だけ取る。"""
         d = os.path.join(self.cache_dir, "c3m", f"{region['region']}_{region['version']}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.c3m")
-        if os.path.exists(path):
-            return open(path, "rb").read()
+        b = cache.read(path)
+        if b is not None:
+            return b
         if os.path.exists(path + ".empty"):
             return None
         with self._tile_lock(("c3m", region["region"], region["version"], z, x, y, h)):
-            if os.path.exists(path):
-                return open(path, "rb").read()
+            b = cache.read(path)
+            if b is not None:
+                return b
             if os.path.exists(path + ".empty"):
                 return None
             b = self.tile(region, x, y, z, h)
@@ -570,9 +572,8 @@ class Client:
         """目録 1 枚（cache/style100/<版>/ に保存する）。データのない所は None。"""
         url, v = self._r3d_index
         path = os.path.join(self.cache_dir, f"style{STYLE_R3D_INDEX}", str(v), str(z), f"{x}_{y}.c3mm")
-        if os.path.exists(path):
-            b = open(path, "rb").read()
-        else:
+        b = cache.read(path)
+        if b is None:
             r = self._get(f"{url}?style={STYLE_R3D_INDEX}&v={v}&x={x}&y={y}&z={z}")
             if r.status_code in (204, 404):
                 b = b""
@@ -599,14 +600,16 @@ class Client:
         d = os.path.join(self.cache_dir, "r3d", f"{region['region']}_{v}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.r3d")
         if not self.nocache:
-            if os.path.exists(path):
-                return open(path, "rb").read()
+            b = cache.read(path)
+            if b is not None:
+                return b
             if os.path.exists(path + ".empty"):
                 return None
         with self._tile_lock(("r3d", region["region"], v, z, x, y, h)):
             if not self.nocache:
-                if os.path.exists(path):
-                    return open(path, "rb").read()
+                b = cache.read(path)
+                if b is not None:
+                    return b
                 if os.path.exists(path + ".empty"):
                     return None
             b = self.r3d_tile(region, x, y, z, h)
@@ -619,11 +622,13 @@ class Client:
         1 回だけ取る（前は同じ地形のタイルを 2 つのスレッドが取り、Windows では保存の置き換えがぶつかって失敗した）。"""
         v = self.manifest.versions.get(style, 0)
         path = os.path.join(self.cache_dir, f"style{style}", str(v), str(z), f"{x}_{y}.{ext}")
-        if os.path.exists(path):
-            return open(path, "rb").read() or None
+        b = cache.read(path)
+        if b is not None:
+            return b or None
         with self._tile_lock((style, v, z, x, y)):
-            if os.path.exists(path):
-                return open(path, "rb").read() or None
+            b = cache.read(path)
+            if b is not None:
+                return b or None
             url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
             r = self._get(url, lane="ground")
             if r.status_code == 404:
