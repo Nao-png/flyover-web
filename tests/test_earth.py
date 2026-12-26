@@ -1,13 +1,14 @@
 """地球儀のビューア（earth）の部品のうち、Apple のデータなしで確かめられるもののテスト。"""
 import io
 import json
+import os
 import struct
 
 import numpy as np
 from PIL import Image
 
 from flyover import client as cl
-from flyover import glb, terrain
+from flyover import earth, glb, terrain
 from flyover.c3m import C3M, Material, Mesh
 from test_basic import _offline_client, _pb
 
@@ -468,7 +469,7 @@ def test_client_tile_cached_and_r3d_single_flight(tmp_path):
         time.sleep(0.05)
         return b"C3M-DATA"
 
-    def fake_r3d(region, x, y, z, h):
+    def fake_r3d(region, x, y, z, h, lane):
         r3d_calls.append((x, y, z, h))
         time.sleep(0.05)
         return b"R3D-DATA"
@@ -510,8 +511,9 @@ def test_client_style_tile_single_flight(tmp_path):
 
 
 def test_client_r3d_heights_prefetches_neighbor_indices(tmp_path):
+    import contextlib
     import threading
-    import time
+    from types import SimpleNamespace
 
     c = object.__new__(cl.Client)
     c.cache_dir = str(tmp_path)
@@ -524,20 +526,67 @@ def test_client_r3d_heights_prefetches_neighbor_indices(tmp_path):
     loaded = []
     done_ev = threading.Event()
 
-    class DummyIdx:
-        def __init__(self, key):
-            self.heights = {(17, 160, 320): [0, 1]} if key == (13, 10, 20) else {}
-
-    def fake_load(iz, ix, iy):
+    def fake_load(iz, ix, iy, lane="bulk"):
         loaded.append((iz, ix, iy))
         if len(loaded) >= 5:
             done_ev.set()
-        return DummyIdx((iz, ix, iy))
+        return {(17, 160, 320): [0, 1]} if (iz, ix, iy) == (13, 10, 20) else {}
 
     c._load_index = fake_load
+    c._net = SimpleNamespace(turn=lambda alone: contextlib.nullcontext())
     assert c.r3d_heights(160, 320, 17) == [0, 1]
     assert done_ev.wait(timeout=3.0)
     if c._prefetch_pool is not None:
         c._prefetch_pool.shutdown(wait=True)
     assert set(loaded) == {(13, 10, 20), (13, 9, 20), (13, 11, 20), (13, 10, 19), (13, 10, 21)}
     assert len(loaded) == 5
+
+
+def test_net_turn_waits_for_visible_tiles():
+    """裏のもの（lane="back"）は、見えているタイルを取っている間は BACK_BUSY 本まで。alone なら 1 本も取らない"""
+    import threading
+    import time
+
+    net = cl.Net(object())
+    net.QUIET = 0.05
+    net.active["bulk"] = 1
+    now, most, count, lock = [0], [0], [0], threading.Lock()
+
+    def back(alone):
+        with net.turn(alone):
+            with lock:
+                now[0] += 1
+                most[0] = max(most[0], now[0])
+                count[0] += 1
+            time.sleep(0.02)
+            with lock:
+                now[0] -= 1
+
+    waiting = [threading.Thread(target=back, args=(True,)) for _ in range(3)]
+    [t.start() for t in waiting]
+    time.sleep(0.15)
+    assert count[0] == 0
+    ts = [threading.Thread(target=back, args=(False,)) for _ in range(6)]
+    [t.start() for t in ts]
+    [t.join(3) for t in ts]
+    assert count[0] == 6 and most[0] <= net.BACK_BUSY
+    net.active["bulk"] = 0              # 見えているタイルを取り終えたら動く
+    [t.join(3) for t in waiting]
+    assert count[0] == 9
+
+
+def _die_once(path):
+    """1 回目だけ、作業プロセスごと落ちる（印のファイルを残す）"""
+    if not os.path.exists(path):
+        open(path, "w").close()
+        os._exit(3)
+    return "ok"
+
+
+def test_workers_restart_after_a_process_dies(tmp_path):
+    w = earth.Workers(2, int)
+    try:
+        assert w.run(_die_once, str(tmp_path / "died")) == "ok"      # 落ちた仕事は、作り直してやり直す
+        assert w.run(abs, -4) == 4                                   # そのあとの仕事も動く
+    finally:
+        w.pool.shutdown()

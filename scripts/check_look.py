@@ -25,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REF = os.path.join(ROOT, "tests", "data", "look_reference.json")
 TOL = 2   # 区画の平均の色（0〜255）の違いをここまでは同じとみなす（GPU やドライバーの丸めの違い）
 
-# 名前、URL の ? のあと、# のあと（カメラ）、雲を出すか。apple の場所は既定で、google と ?light=（朝・夕方・夜景・夕暮れ）は
+# 名前、URL の ? のあと、# のあと（カメラ）、雲を出すか。apple の場所は既定で、google と ?light=（朝・昼・夕方・夜景・夕暮れ）は
 # --cases all のときだけ。毎回同じ画面になるよう、動く車の光（?traffic=0）と波（?waveAnim=0）は止める
 CASES = [
     ("apple_bay_clouds", "look=apple", "35.6300,139.7600,500m,330h,80t", True, "apple"),
@@ -38,8 +38,10 @@ CASES = [
     ("evening_bridge", "look=google&light=evening&waveAnim=0", "35.6400,139.7650,250m,160h,84t", True, "all"),
     ("morning_shinjuku", "look=google&light=morning&waveAnim=0", "35.6890,139.7040,250m,265h,80t", True, "all"),
     ("morning_bay_apple", "look=apple&light=morning", "35.6300,139.7600,500m,330h,80t", False, "all"),
+    ("day_shinjuku", "look=apple&light=day&waveAnim=0", "35.6890,139.7040,250m,265h,80t", False, "all"),
     ("night_bay", "light=night&traffic=0", "35.6300,139.7600,500m,330h,80t", True, "all"),
     ("night_shinjuku", "light=night&traffic=0", "35.6890,139.7040,250m,265h,80t", False, "all"),
+    ("night_shibuya_near", "light=night&traffic=0", "35.6595,139.7005,100m,320h,60t", False, "all"),
     ("night_bay_8bit", "light=night&traffic=0&hdr=0", "35.6300,139.7600,500m,330h,80t", False, "all"),
     ("dusk_bay", "light=dusk&traffic=0", "35.6300,139.7600,500m,330h,80t", True, "all"),
 ]
@@ -78,7 +80,7 @@ def free_port():
 
 def start_server(root, cache):
     port = free_port()
-    proc = subprocess.Popen([sys.executable, os.path.join(root, "scripts", "earth.py"), str(port), "--r3d", "--cache", cache],
+    proc = subprocess.Popen([sys.executable, os.path.join(root, "scripts", "earth.py"), str(port), "--r3d", "--cache", cache, "--cache-limit", "0"],
                             cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(300):
         try:

@@ -7,14 +7,14 @@
 // - LOAD_CENTER、flyLayout・linear・repeat・uniformBuffer（描くときのバインドグループの形、サンプラー、タイルごとの値）、
 //   waveView・waveSampler（波の画像）
 // - TX（gpu-textures.js の写真のテクスチャ）、GR（gpu-ground.js の地面のタイル。heightRange・UNKNOWN_RANGE・sphereOut を使う）
-// - redraw（描き直す）、restale（選び直す）、changed（その両方）、isStill(now)（カメラが止まっているか）、frameMs（前のコマの CPU の時間 [ms]）
+// - redraw（描き直す）、restale（選び直す）、changed（その両方）、isStill(now)（カメラが止まっているか）
 // 返すもののうち hevc（HEVC で受け取るか）、flyActive（読み込み中の数）、flyModels（載せた数）は、変わっていく値なので、そのつど読む
 'use strict';
 async function makeFlyover(device, o) {
 const { A, RAD, add, sub, mul, dot, len, norm, clamp, ecef, geodetic, enu, mercLat, sunAt } = GM;
 const { cfg, params, cam, fovy, hostBase, geoid, light, NIGHT, WATER, season, seasonStat, seasonWorker, seasonMark,
   LOAD_CENTER, flyLayout, linear, repeat, uniformBuffer, waveView, waveSampler, TX, GR,
-  redraw, restale, changed, isStill, frameMs } = o;
+  redraw, restale, changed, isStill } = o;
 const { dropTexture, decodeImage, bitmapTexture, upReadyP, opfsCache, bcTextureFromBytes, bcYuv, yuvTextures, frameTextures,
   dropFrames, planeTextures, noRoad, noArea, noDir, white, whiteR } = TX;
 const { heightRange, UNKNOWN_RANGE, sphereOut } = GR;
@@ -33,6 +33,7 @@ const FLY_COARSE_Z = 8, FLY_PEN = Math.max(1, Number(params.get('flypen')) || 4)
 // カメラが止まっている間は、1 コマに UPLOADS_STILL まで載せる（コマが重くなっても目立たない。展開を同時にするようにしたら、
 // 載せるのを待つようになった）。?upstill= で変えられる（4 で前と同じ）
 const UPLOADS_STILL = Math.max(1, Math.round(Number(params.get('upstill')) || 16));
+const UPLOAD_MS = 4, UPLOAD_MS_STILL = 10;       // 1 コマで載せるのに使ってよい時間 [ms]（動かしている間、止まっている間）
 // ?raw=1: Flyover のタイルを、サーバーで glb にせず、Apple から受け取ったまま（/api/r3d/、/api/c3m/）受け取って、
 // ブラウザの作業用のスレッド（c3m.js と r3d.js）で読み解く。--r3d のサーバーなら新しい Flyover（R3D。ないタイルと
 // 読めないタイルは古い Flyover）、そうでなければ古い Flyover（C3M）。?c3m=1 はいつも古い Flyover。画像は HEVC のまま
@@ -250,8 +251,11 @@ async function flyLoad(t) {
   // 夜景の道路の向きの画像（車の流れと街灯の列）
   const dirsP = NIGHT ? fetch(`${hostBase(t.x + t.y + 3)}/api/roaddir/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
     .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
-  // 夜景の範囲の画像（水面・商業地・線路・競技場）
-  const areasP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 2)}/api/areas/${t.z}/${t.x}/${t.y}.png?v=2`, { signal: ac.signal })
+  // 夜景の街灯の画像（いちばん近い街灯までのずれ）
+  const lampsP = NIGHT ? fetch(`${hostBase(t.x + t.y)}/api/lamps/${t.z}/${t.x}/${t.y}.png?v=4`, { signal: ac.signal })
+    .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
+  // 夜景の範囲の画像（水面・商業地と店・線路・競技場）
+  const areasP = NIGHT || WATER ? fetch(`${hostBase(t.x + t.y + 2)}/api/areas/${t.z}/${t.x}/${t.y}.png?v=3`, { signal: ac.signal })
     .then(r => r.ok ? r.arrayBuffer() : null).then(b => b && decodeImage(new Uint8Array(b), 'image/png', false, true)).catch(() => null) : null;
   try {
     let buf;
@@ -320,9 +324,15 @@ async function flyLoad(t) {
     }
     const images = await Promise.all((g.images || []).map((im, i) => need.has(i)
       ? decodeImage(view(im.bufferView), im.mimeType, false) : null));
-    const roads = roadsP && await roadsP, areas = areasP && await areasP, dirs = dirsP && await dirsP;
+    // 道路と範囲の画像。夜は待つ（街灯や車の光の元）。昼は水面の見た目にしか使わないので、まだ届いていなければ待たずに
+    // 建物を出し、届いてから付ける（addMaps）。初めての場所では地図のサーバーから取るのに数秒かかり、その間、建物が出ないまま
+    // 読み込みの枠（FLY_ACTIVE）もふさいでいた
+    const mapsP = Promise.all([roadsP, areasP, dirsP, lampsP]);
+    let maps = NIGHT ? await mapsP : await Promise.race([mapsP, new Promise(r => setTimeout(r, 0))]);
+    if (!maps) { maps = []; mapsP.then(([r, a]) => addMaps(t, r, a)); }
+    const [roads, areas, dirs, lamps] = maps;
     tm.queued = performance.now();
-    uploads.push({ t, g, bin, frames, images, roads, areas, dirs, tm });
+    uploads.push({ t, g, bin, frames, images, roads, areas, dirs, lamps, tm });
     queued = true;
     if (light) setSun0(t);
   } catch (e) {
@@ -396,9 +406,112 @@ function lowGround(t, g, bin, center, step) {
   if (params.get('gnd') === '0') return { low, grid: new Array(16).fill(low) };   // 比べる用: タイル全体で 1 つ
   return { low, grid: grid.map(x => Number.isFinite(x) ? x : low) };
 }
+// 車と電車（gpu-traffic.js。ページが TRAFFIC_CONFIG を決めたとき。takaoka.html）を置く地面の高さ: タイルを CARS_N x CARS_N の区画に分け、区画ごとに頂点の高さの
+// 低いほうから 1 割のところ（t.ground から上へ [m]）。写真に写った車や、道にかかる屋根の上に乗らないよう、まわり 3 x 3 の区画の
+// いちばん低い値にする（建物の屋根だけの区画が道の区画の高さを引き上げない）。頂点のない区画はとなりの値で埋める。
+// タイルを捨てても覚えておく（flyHeights。数が増えすぎたら古いものから捨てる）
+const CARS = typeof TRAFFIC_CONFIG !== 'undefined', CARS_N = 16, CARS_KEEP = 6000;
+const flyHeights = new Map();
+// a の lo 番目から hi - 1 番目までの中で、小さいほうから k 番目（lo から数えた添字）の値。全部は並べ替えない（a は並びが変わる）
+function nth(a, lo, hi, k) {
+  hi--;
+  while (lo < hi) {
+    const p = a[(lo + hi) >> 1];
+    let i = lo, j = hi;
+    while (i <= j) {
+      while (a[i] < p) i++;
+      while (a[j] > p) j--;
+      if (i <= j) { const t = a[i]; a[i++] = a[j]; a[j--] = t; }
+    }
+    if (k <= j) hi = j; else if (k >= i) lo = i; else break;
+  }
+  return a[k];
+}
+// タイルを GPU に載せるたびに 1 回、画面のスレッドで動く。数万個の高さを区画ごとの配列に入れて並べ替えると 1 枚 5〜15 ms かかり、
+// 載せる順番待ちができたので、使い回す配列に入れて、要る順位の値だけを探す（0.5〜1 ms）
+let fgH = new Float64Array(1 << 16), fgS = new Float64Array(1 << 16), fgC = new Uint8Array(1 << 16);      // 高さ、区画の順に並べた高さ、区画
+function fineGround(t, g, bin, center, step) {
+  const N = CARS_N, base = dot(sub(center, t.ground), t.up), off = sub(t.ground, center), W = t.width;
+  const [ox, oy, oz] = off, [ux, uy, uz] = t.up, [ex, ey, ez] = t.east, [nx, ny, nz] = t.north;
+  const start = new Uint32Array(N * N + 1);
+  let n = 0;
+  for (const p of g.meshes[0].primitives) {
+    if (g.materials[p.material].alphaMode === 'BLEND') continue;          // 木（スプラット）は使わない
+    const ac = g.accessors[p.attributes.POSITION], bv = g.bufferViews[ac.bufferView];
+    const v = new Int16Array(bin.buffer, bin.byteOffset + (bv.byteOffset || 0) + (ac.byteOffset || 0), ac.count * 4);
+    const every = Math.max(1, Math.floor(ac.count / 60000)), most = n + Math.ceil(ac.count / every);
+    if (most > fgH.length) {
+      const h = new Float64Array(most * 2), c = new Uint8Array(most * 2);
+      h.set(fgH.subarray(0, n)); c.set(fgC.subarray(0, n));
+      fgH = h; fgC = c; fgS = new Float64Array(most * 2);
+    }
+    for (let i = 0; i < ac.count; i += every) {
+      const x = step * v[i * 4], y = step * v[i * 4 + 1], z = step * v[i * 4 + 2];
+      const dx = x - ox, dy = y - oy, dz = z - oz;
+      const cu = Math.floor((0.5 + (dx * ex + dy * ey + dz * ez) / W) * N);
+      const cv = Math.floor((0.5 - (dx * nx + dy * ny + dz * nz) / W) * N);
+      if (cu >= 0 && cu < N && cv >= 0 && cv < N) { fgH[n] = base + x * ux + y * uy + z * uz; start[(fgC[n] = cv * N + cu) + 1]++; n++; }
+    }
+  }
+  if (n < 50) return null;
+  for (let k = 0; k < N * N; k++) start[k + 1] += start[k];
+  fgS.set(fgH.subarray(0, n));
+  const cut = nth(fgS, 0, n, n >> 1) - 30;         // 継ぎ目を隠す縁（真ん中より 30 m 以上低い頂点）は使わない
+  const end = start.slice(0, N * N);
+  for (let i = 0; i < n; i++) if (fgH[i] > cut) fgS[end[fgC[i]]++] = fgH[i];
+  let grid = Array.from(end, (e, k) => { const m = e - start[k]; return m >= 3 ? nth(fgS, start[k], e, start[k] + Math.floor(m * 0.1)) : NaN; });
+  const at = (r, c) => r >= 0 && r < N && c >= 0 && c < N ? grid[r * N + c] : NaN;
+  for (let pass = 0; pass < N && grid.some(Number.isNaN); pass++) {
+    grid = grid.map((h, k) => {
+      if (!Number.isNaN(h)) return h;
+      const r = Math.floor(k / N), c = k % N, nb = [at(r - 1, c), at(r + 1, c), at(r, c - 1), at(r, c + 1)].filter(x => !Number.isNaN(x));
+      return nb.length ? nb.reduce((a, b) => a + b) / nb.length : NaN;
+    });
+  }
+  const low = grid.map((h, k) => {
+    const r = Math.floor(k / N), c = k % N;
+    let m = h;
+    for (let dr = -1; dr <= 1; dr++) for (let dc = -1; dc <= 1; dc++) { const x = at(r + dr, c + dc); if (x < m) m = x; }
+    return m;
+  });
+  if (low.some(Number.isNaN)) return null;
+  return { grid: Float32Array.from(low), ground: t.ground, east: t.east, north: t.north, up: t.up, width: W, z: t.z };
+}
+// 地面の高さ [m]（楕円体高）と、それを取ったタイルのズーム。覚えている Flyover のタイルのうち、いちばん細かいもので。なければ null
+// zMin より粗いタイルは見ない。走る車ごとに毎コマ呼ばれるので、タイルの番号は 1 度だけ計算し、鍵は数にする
+const heightKey = (z, x, y) => (z * 1048576 + x) * 1048576 + y;
+function groundAt(lat, lon, zMin = FLY.min) {      // 度
+  const n = 2 ** FLY.max, X = Math.floor((lon + 180) / 360 * n), Y = Math.floor((1 - Math.asinh(Math.tan(lat * RAD)) / Math.PI) / 2 * n);
+  for (let z = FLY.max; z >= zMin; z--) {
+    const g = flyHeights.get(heightKey(z, X >> (FLY.max - z), Y >> (FLY.max - z)));
+    if (!g) continue;
+    const d = sub(ecef(lat * RAD, lon * RAD, 0), g.ground), N = CARS_N;
+    const u = clamp((0.5 + dot(d, g.east) / g.width) * N - 0.5, 0, N - 1), v = clamp((0.5 - dot(d, g.north) / g.width) * N - 0.5, 0, N - 1);
+    const c0 = Math.min(Math.floor(u), N - 2), r0 = Math.min(Math.floor(v), N - 2), fu = u - c0, fv = v - r0, G = g.grid;
+    const h0 = G[r0 * N + c0] * (1 - fu) + G[r0 * N + c0 + 1] * fu, h1 = G[(r0 + 1) * N + c0] * (1 - fu) + G[(r0 + 1) * N + c0 + 1] * fu;
+    return { h: h0 * (1 - fv) + h1 * fv, z };
+  }
+  return null;
+}
 // glb の形（flyover/glb.py の tile_glb）: 位置は int16 x 4（4 つ目は HEVC の材質の番号）で、ノードの translation（中心）と
 // scale（1 刻みの長さ）で戻す
-function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
+// あとから届いた道路と範囲の画像（昼）。GPU に載る前に届いたら、載せる列のものに入れる。載せたあとなら、画像の組
+// （バインドグループ）を作り直して、描く命令の束も作り直させる（mapsRev）
+let mapsRev = 0;
+function addMaps(t, roads, areas) {
+  if (!roads && !areas) return;
+  const u = uploads.find(u => u.t === t);
+  if (u) { u.roads = roads; u.areas = areas; return; }
+  const md = t.model;
+  if (!md || md.roads || md.areas) return [roads, areas].forEach(b => b && b.close && b.close());
+  const [r, a] = [roads, areas].map(b => b ? bitmapTexture(b, 'fly') : null);
+  for (const x of [r, a]) if (x) md.texs.push(x);
+  md.roads = !!r; md.areas = !!a;
+  for (const p of md.prims) p.bind = p.makeBind(r, a);
+  mapsRev++;
+  redraw();
+}
+function upload({ t, g, bin, frames, images, roads, areas, dirs, lamps, tm }) {
   const node = g.nodes[0], center = node.translation, step = node.scale[0];
   const used = new Set();
   for (const p of g.meshes[0].primitives) {
@@ -441,6 +554,8 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
   if (areaTex) texs.push(areaTex);
   const dirTex = dirs ? bitmapTexture(dirs, 'fly') : null;
   if (dirTex) texs.push(dirTex);
+  const lampTex = lamps ? bitmapTexture(lamps, 'fly') : null;
+  if (lampTex) texs.push(lampTex);
   const imgTex = images.map((b, i) => {
     if (!b) return null;
     const shadeOnly = g.materials.every(m => !(m.pbrMetallicRoughness && m.pbrMetallicRoughness.baseColorTexture
@@ -463,23 +578,33 @@ function upload({ t, g, bin, frames, images, roads, areas, dirs, tm }) {
     }
     if (!tex) continue;
     const shade = light && m.occlusionTexture ? imgTex[g.textures[m.occlusionTexture.index].source] : null;
-    const bind = device.createBindGroup({ layout: flyLayout, entries: [
+    const makeBind = (roadTex, areaTex) => device.createBindGroup({ layout: flyLayout, entries: [
       { binding: 0, resource: { buffer: uniformBuffer, size: 224 } }, { binding: 1, resource: samp },
       { binding: 2, resource: tex.createView() }, { binding: 3, resource: (yuv ? yuv.uv : white).createView() },
       { binding: 4, resource: (shade || whiteR).createView() }, { binding: 5, resource: (roadTex || noRoad).createView() },
       { binding: 6, resource: (areaTex || noArea).createView() },
-      { binding: 7, resource: waveView }, { binding: 8, resource: waveSampler }, { binding: 9, resource: (dirTex || noDir).createView() }] });
-    if (m.alphaMode === 'BLEND') prims.push({ splat: true, pos, uv, col: at(p.attributes.COLOR_0), count: pos.count, bind });
+      { binding: 7, resource: waveView }, { binding: 8, resource: waveSampler }, { binding: 9, resource: (dirTex || noDir).createView() },
+      { binding: 10, resource: (lampTex || noRoad).createView() }] });
+    const bind = makeBind(roadTex, areaTex);
+    if (m.alphaMode === 'BLEND') prims.push({ splat: true, pos, uv, col: at(p.attributes.COLOR_0), count: pos.count, bind, makeBind });
     else {
       const ix = at(p.indices);
-      prims.push({ splat: false, yuv: !!yuv, pos, uv, uvFloat: uv.ac.componentType === 5126, ix, ix32: ix.ac.componentType === 5125, bind });
+      prims.push({ splat: false, yuv: !!yuv, pos, uv, uvFloat: uv.ac.componentType === 5126, ix, ix32: ix.ac.componentType === 5125, bind, makeBind });
     }
   }
   const mid = add(center, mul([(lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2], step));
   flySphere.set(t.key, { c: mid, r: len(sub(hi, lo)) * step / 2 });
   t.model = { buf: gbuf, texs, prims, center, step, off: sub(t.ground, center), ground: NIGHT ? lowGround(t, g, bin, center, step) : { low: 0, grid: new Array(16).fill(0) },
     sea: WATER || NIGHT ? geoid(mercLat(t.y + 0.5, 2 ** t.z), (t.lonW + t.lonE) / 2) : 0,   // 水面の海抜用のジオイド高 [m]
-    roads: !!roadTex };
+    roads: !!roadTex, areas: !!areaTex };
+  if (CARS) {
+    const fg = fineGround(t, g, bin, center, step);
+    if (fg) {
+      const k = heightKey(t.z, t.x, t.y);
+      flyHeights.delete(k); flyHeights.set(k, fg);
+      if (flyHeights.size > CARS_KEEP) flyHeights.delete(flyHeights.keys().next().value);
+    }
+  }
   t.state = 'ready'; flyModels++;
   t.usedAt = performance.now();
   if (tm && flyLog.length < 5000) { tm.ready = t.usedAt; flyLog.push(tm); }
@@ -599,15 +724,17 @@ function flyUploads() {
   }
   if (!uploads.length) return;
   uploads.sort((a, b) => ((a.t.wanted === fframe ? 0 : 1e9) + a.t.pri) - ((b.t.wanted === fframe ? 0 : 1e9) + b.t.pri));
-  // 1 コマが重いときは 1 枚だけ。止まっているときは多めに
-  const lim = frameMs() > 14 ? 1 : isStill(now) ? UPLOADS_STILL : UPLOADS_PER_FRAME;
-  for (const u of uploads.splice(0, lim)) upload(u);
+  // 使った時間で切り上げる（少なくとも 1 枚）。前は、前のコマが 14 ms より重ければ 1 枚だけにしていて、描くのが重いだけの
+  // ときも載せるのが止まり、展開の終わったタイルが 1 秒以上待っていた
+  const still = isStill(now), lim = still ? UPLOADS_STILL : UPLOADS_PER_FRAME, ms = still ? UPLOAD_MS_STILL : UPLOAD_MS;
+  for (let n = 0; n < lim && uploads.length && (!n || performance.now() - now < ms); n++) upload(uploads.shift());
   restale();
   if (uploads.length) redraw();
 }
 
 return {
-  RAW, hevcStat, flySphere, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads,
+  get mapsRev() { return mapsRev; },
+  RAW, hevcStat, flySphere, groundAt, flyHeights, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads,
   get hevc() { return hevc; }, get flyActive() { return flyActive; }, get flyModels() { return flyModels; },
 };
 }

@@ -42,11 +42,13 @@ Then open one of these in the browser:
 |---|---|
 | http://localhost:8000/gpu.html | **WebGPU version** (recommended). Lighter, and decodes the new Flyover's HEVC photos with the GPU's video hardware |
 | http://localhost:8000/gpu-apple.html | The WebGPU version's apple-only page. Apple Maps' colors only, without clouds; it does not load the files for the atmosphere look, clouds, `?light=` (morning, evening, night view and so on) or `?season=` |
+| http://localhost:8000/takaoka.html | A page just for Takaoka: the WebGPU version plus cars driving along the roads (OpenStreetMap) and the Man'yō line Aitram, the KiHa 40 on the Himi and Jōhana lines the Ainokaze Toyama Railway 521 series and the Hokuriku Shinkansen E7 series. The trains, the passenger and kei cars, the trucks and the buses (Kaetsunō Bus) are shapes made from reference photos (published dimensions for the trains, approximate ones for the cars, buses and trucks). With `?carve=1` they are cut out of vehicles standing in the photo 3D instead, such as in depots and car parks (the V key shows or hides them) |
 | http://localhost:8000/ | CesiumJS version (WebGL), for browsers without WebGPU |
 
 - With `--r3d`, the new Flyover is used wherever it exists, and the old one only where it does not. Without it, only the old Flyover is shown
 - To use another port, run e.g. `python scripts/earth.py 8080 --r3d`
 - Data is fetched from Apple as you view it. Places you have seen are saved in `cache/`, so they load faster the second time
+- `cache/` is kept to 30 GB. When it grows past that, the files unused for longest are deleted when the server starts and every 30 minutes. Change the limit with e.g. `--cache-limit 50` (GB; `0` for no limit)
 
 ## Globe viewer
 
@@ -63,25 +65,34 @@ Press the `?` button at the bottom right or the `?` key to show the list at any 
 | Rotate and tilt | Shift + drag, middle-button drag | Shift + arrows |
 | Look around | Ctrl + drag | |
 | North up, straight down, both | Click the compass | N, U, R |
-| Switch the look (Apple Maps / with atmosphere) | "A / G" button on the right | G |
+| Switch the look (Apple Maps / with atmosphere) | Settings (WebGPU viewer; "A / G" button on the right in the current viewer) | G |
 | Switch between 2D and 3D | "3D" button on the right | O |
 | Screenshot | Camera button on the right | P (4K with Shift + P) |
+| Settings (WebGPU viewer) | Gear button on the right | , |
 
 Hold Alt while moving to move slowly.
+
+The settings cover quality (light, standard or fine as a whole, or resolution, building detail and so on one by one), clouds, morning-to-night light, tree colors, blur, and cars and trains. Choices are kept in this browser and also added to the URL (values already in the URL win). If they turn out too heavy for the page to appear, open it with `?settings=reset` to return to the standard.
 
 ### URL options
 
 | Add | Effect |
 |---|---|
 | `?season=sakura`, `?season=momiji` | Trees become cherry blossoms or autumn leaves (with `--r3d`) |
-| `?light=morning`, `evening`, `cloudy`, `night`, `dusk` | Removes the shadows from the photos and lights them as morning, evening, cloudy, night or dusk (with `--r3d`). With `night` and `dusk`, the WebGPU viewer lights the windows (`?windows=0.3` and so on sets how many, `?bloom=0` turns off the glow, `?time=2` and so on sets the time (0–24, default 21, 18 at dusk), `?traffic=0` stops the car lights, `?reflect=0` turns off reflections on water, `?reflectLight=0.3` and so on sets how strongly lights are reflected (default 0.6; without `?hdr=0` the lights are already brighter, so it acts at 0.35 times that), `?gi=0` turns off city-light bounce, `?volfog=0` turns off the 3D haze, `?sprites=0` turns off point-light glints (each takes a strength multiplier), `?cityCloud=0.2` and so on sets how strongly city lights light the clouds). With `dusk`, `?dusk=-6` and so on sets the sun's height (default -4°; the lower, the more lights are on) |
+| `?light=morning`, `day`, `evening`, `cloudy`, `night`, `dusk` | Removes the shadows from the photos and lights them as morning, daytime, evening, cloudy, night or dusk (with `--r3d`). `day` casts the building shadows again from the daytime sun (WebGPU viewer only). With `night` and `dusk`, the WebGPU viewer lights the windows (`?windows=0.3` and so on sets how many, `?bloom=0` turns off the glow, `?time=2` and so on sets the time (0–24, default 21, 18 at dusk), `?traffic=0` stops the car lights, `?reflect=0` turns off reflections on water, `?reflectLight=0.3` and so on sets how strongly lights are reflected (default 0.6; without `?hdr=0` the lights are already brighter, so it acts at 0.35 times that), `?gi=0` turns off city-light bounce, `?volfog=0` turns off the 3D haze, `?sprites=0` turns off point-light glints (each takes a strength multiplier), `?cityCloud=0.2` and so on sets how strongly city lights light the clouds). With `dusk`, `?dusk=-6` and so on sets the sun's height (default -4°; the lower, the more lights are on) |
 | `?sun=200,10` | Puts the sun at any azimuth and height (degrees). The light's color and strength come from the atmosphere (with `--r3d`) |
-| `?clouds=0.4` | Cloud amount in the sky (0–1, default 0.3; WebGPU viewer; ported from the clouds of [takram's three-geospatial](https://github.com/takram-design-engineering/three-geospatial); clouds cast shadows on the ground, with haze and light shafts). `?clouds=0` removes the cloud system. The cloud button (C key) shows or hides them |
+| `?clouds=0.4` | Cloud amount in the sky (0–1, default 0.3; WebGPU viewer; ported from the clouds of [takram's three-geospatial](https://github.com/takram-design-engineering/three-geospatial); clouds cast shadows on the ground, with haze and light shafts). `?clouds=0` removes the cloud system. The settings panel or the C key shows or hides them |
+| `?cloudstyle=takram` | Returns the clouds to the earlier look (takram's default values; WebGPU viewer). The default is a look closer to cumulus, bright where the sun hits with shadows between the billows (values chosen with the ideas in the README of [Cloud Lab](https://github.com/lovisdotio/cloud-lab) as a guide; no code used) |
 | `?look=apple`, `?look=google` | The look (same as the G key) |
 | `?godrays=0` | Turns off the screen-space light shafts (WebGPU viewer; default 0.35, `?godrays=1` and so on for stronger; not used at night) |
+| `?dof=1` | Depth of field (blurs what is out of focus; WebGPU viewer; `?dof=2` and so on for stronger, `?focus=300` sets the focus distance in metres, otherwise it focuses on the centre of the screen; the F key also turns it on and off, keeping the strength) |
 | `?hazeTop=0.8` | Top of the haze layer in km (WebGPU viewer; by default 0.4–1.5 km from the sun's height; `?hazeTop=0` for the old shape) |
-| `?shadows=0` | Turns off building shadows (WebGPU viewer; with `?light=morning`, `evening` or `?sun=`, buildings cast shadows from the current sun) |
+| `?shadows=0` | Turns off building shadows (WebGPU viewer; with `?light=morning`, `day`, `evening` or `?sun=`, buildings cast shadows from the current sun) |
 | `?phase=0` | Uses the old scattering shape instead of haze that glows strongly around the sun (WebGPU viewer) |
+| `?res=0.75` | Draws at this fraction of the screen resolution (0.25–1, default 1; WebGPU viewer; screenshots are not reduced) |
+| `?clouddiv=4` | Draws the clouds at one nth of the width and height (default 3; 2 for finer, 4 for coarser; WebGPU viewer) |
+| `?cars=0`, `?ncars=400` | Starts with cars and trains hidden; the maximum number of cars (default 1200; takaoka.html) |
+| `?settings=reset` | Clears the choices kept by the settings panel (WebGPU viewer) |
 | `?strat=0` | Removes the stratospheric aerosol (default 1; the purple sky on the sun's side after sunset goes away; `?strat=2` and so on to double it) |
 | `?raw=1` | Shows the Flyover tiles as received from Apple, decoded in the browser instead of converted to glb on the server (WebGPU viewer; needs a browser that decodes HEVC on the GPU). The new Flyover with `--r3d`, otherwise the old one. `?c3m=1` always shows the old Flyover. With `?light=`, only the sun-exposure and glass maps are converted on the server and sent along |
 

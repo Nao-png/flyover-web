@@ -8,7 +8,7 @@
     /api/r3d/<z>/<x>/<y>.bin           新しい Flyover のタイルの R3D を、同じく受け取ったまま（--r3d のとき）。
                                        ないときは 204（ビューアは /api/c3m/ を使う）。?shade=1 なら、そのあとに材質
                                        ごとの日の当たり方の画像を付ける（&night=1 ならガラスの地図も。shade_block を見よ）
-    /api/roads|areas|lights|roaddir/<z>/<x>/<y>.png
+    /api/roads|areas|lights|roaddir|lamps/<z>/<x>/<y>.png
                                        夜景の画像（道路、範囲、夜の明るさ、道路の向き。Earth.night_image を見よ）
     /api/sat/<z>/<x>/<y>.jpg           衛星画像
     /api/terrain/<level>/<x>/<y>.bin   地形（地理座標のタイル、65 x 65 の float32 の楕円体高と、
@@ -19,9 +19,11 @@
 新しい Flyover（style 98、flyover/r3d.py）を使い、そのタイルがないか読めないときは C3M にする。
 """
 import asyncio
+import hashlib
 import http.server
 import json
 import mimetypes
+import multiprocessing
 import os
 import re
 import socketserver
@@ -31,11 +33,12 @@ import threading
 import time
 import traceback
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from . import c3m, glb, huffman, osm, r3d
+from . import c3m, cache, carve, glb, huffman, osm, r3d, rails
 from .client import Client
 from .terrain import DROP, Geoid, Terrain
 
@@ -126,13 +129,12 @@ def build_glb(raws, name, parse=c3m.parse, strict=False, hevc=False, night=False
     return glb.tile_glb(tiles, hevc=hevc, night=night) if tiles else None
 
 
-def _warm_worker():
-    """作業プロセスの準備（最初のタイルを待たせないよう、起動時に済ませる）。ブラウザと CPU を
-    取り合わないよう、優先度を少し下げ、HEIC の復号は 1 本のスレッドでする（既定ではコアの数だけ
-    使い、作業プロセスの数とかけ合わさって取り合いになる）。"""
-    import pillow_heif
-    from pillow_heif import register_heif_opener
-
+def _background():
+    """作業プロセスに共通の準備: 優先度を少し下げ、サーバーが強制終了されたら一緒に終わる（残ると、1 つ 1 GB ほどの
+    仮想メモリを抱え続ける）。"""
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        threading.Thread(target=lambda: (parent.join(), os._exit(0)), daemon=True).start()
     if sys.platform == "win32":
         import ctypes
 
@@ -140,6 +142,37 @@ def _warm_worker():
         k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)     # BELOW_NORMAL_PRIORITY_CLASS
     else:
         os.nice(5)
+
+
+_osm = None         # 地図の画像を作る作業プロセスの OSM（読み解いたタイルを覚えておくので、プロセスに 1 つ）
+
+
+def _osm_worker(cache_dir):
+    global _osm
+    _background()
+    _osm = osm.OSM(cache_dir)
+
+
+def _osm_image(kind, z, x, y, marble):
+    """道路などの画像（別のプロセスで動かす。Earth.night_image）。"""
+    if kind == "roads":
+        return _osm.image(z, x, y, marble)
+    return {"areas": _osm.areas, "lights": _osm.night_tile, "roaddir": _osm.direction, "lamps": _osm.lamps}[kind](z, x, y)
+
+
+def _osm_ways(x, y):
+    """車と電車を走らせる道の JSON（別のプロセスで動かす。Earth.ways）。"""
+    return json.dumps(osm.ways(_osm.tile(x, y), x, y), separators=(",", ":")).encode()
+
+
+def _warm_worker():
+    """作業プロセスの準備（最初のタイルを待たせないよう、起動時に済ませる）。ブラウザと CPU を
+    取り合わないよう、優先度を少し下げ、HEIC の復号は 1 本のスレッドでする（既定ではコアの数だけ
+    使い、作業プロセスの数とかけ合わさって取り合いになる）。"""
+    import pillow_heif
+    from pillow_heif import register_heif_opener
+
+    _background()
     pillow_heif.options.DECODE_THREADS = 1
     register_heif_opener()
     for p in COMMON_HUFFMAN:
@@ -151,6 +184,41 @@ def _warm_worker():
 
 def _warm_wait():
     time.sleep(0.5)      # 1 つのプロセスに片寄らず、全部のプロセスが立ち上がるように
+
+
+class Workers:
+    """作業プロセスの集まり。ProcessPoolExecutor は、プロセスが 1 つでも落ちると、そのあとの仕事が全部失敗する（建物が
+    サーバーを立ち上げ直すまで出なくなった）ので、集まりを作り直してやり直す。3 回続けて落ちたら、あきらめて例外にする
+    （その仕事自体がプロセスを落とすとき）。"""
+
+    def __init__(self, n, initializer, initargs=()):
+        self.n, self._args, self._lock = n, (initializer, initargs), threading.Lock()
+        self.pool = self._new()
+
+    def _new(self):
+        return ProcessPoolExecutor(self.n, initializer=self._args[0], initargs=self._args[1])
+
+    def warm(self):
+        """全部のプロセスを裏で立ち上げる"""
+        for _ in range(self.n):
+            threading.Thread(target=self.run, args=(_warm_wait,), daemon=True).start()
+
+    def run(self, fn, *args):
+        """fn(*args) を作業プロセスで動かし、終わるまで待って結果を返す"""
+        for last in (False, False, True):
+            pool, procs = self.pool, []
+            try:
+                job = pool.submit(fn, *args)
+                procs = list((getattr(pool, "_processes", None) or {}).values())
+                return job.result()
+            except BrokenProcessPool:
+                with self._lock:
+                    if self.pool is pool:
+                        codes = [p.exitcode for p in procs]          # 落ちた理由の手がかり（ほかのプロセスは道連れで止められる）
+                        print(f"  作業プロセスが落ちたので作り直す: {fn.__name__}、終了コード {codes}", flush=True)
+                        self.pool = self._new()
+                if last:
+                    raise
 
 
 def _pack_raw(raws):
@@ -200,11 +268,16 @@ class Earth:
         # 4 分の 1（多くて 4 つ）にする（新しい Flyover を HEVC のまま渡せば、高さ区分 1 つ 50 ms ほど。
         # 待ちのほとんどは Apple からの取得）。全部の立ち上げに数秒かかるので、起動時に裏で立ち上げておく
         n = max(2, min(4, (os.cpu_count() or 4) // 4))
-        self.cpu = ProcessPoolExecutor(n, initializer=_warm_worker)
-        threading.Thread(target=lambda: [self.cpu.submit(_warm_wait) for _ in range(n)],
-                         daemon=True).start()
+        self.cpu = Workers(n, _warm_worker)
+        # 地図（OpenStreetMap）を読み解いて画像にするのは、別のプロセスでする。このプロセスのスレッドで計算すると、Python は
+        # 計算を 1 つずつしか進めないので、その間 Apple から届くタイルを受け取れず、初めての場所の建物が 5 秒ほど遅れた
+        self.osm = osm.OSM(cache_dir)
+        self.osm_cpu = Workers(2, _osm_worker, (cache_dir,))
+        self.cpu.warm()
+        self.osm_cpu.warm()
         self.terrain = Terrain(self.client, Geoid(cache_dir, self.client.http), self.map)
-        self.osm = None                # 夜景の道路（使うときに作る）
+        # 線路の高さを測るためのもの。見えている建物のタイルとスレッドや作業プロセスを取り合わないよう、分けて少なくする
+        self.slow, self.slow_cpu = ThreadPoolExecutor(24), ThreadPoolExecutor(2)
         self._locks, self._locks_lock = {}, threading.Lock()
         self.tile_hosts = []            # タイルを受けるアドレス（serve が足す）
 
@@ -240,8 +313,9 @@ class Earth:
         t0 = time.perf_counter()
         with self._lock(("glb", z, x, y, hevc, night)):
             timing["wait"] = (time.perf_counter() - t0) * 1000
-            if os.path.exists(path) and not self.client.nocache:
-                return open(path, "rb").read() or None
+            b = None if self.client.nocache else cache.read(path)
+            if b is not None:
+                return b or None
             t0 = time.perf_counter()
             out = None
             if self.r3d and z >= R3D_MIN_ZOOM:
@@ -251,12 +325,12 @@ class Earth:
                 # 保存せずに 502 を返し、ビューアがあとで取り直す
                 if any(raws):
                     # 1 区分でも読めなければ、タイルごと C3M にする（区分が欠けて建物の上が消えないよう）
-                    out = self.cpu.submit(build_glb, raws, f"{z}/{x}/{y} r3d", r3d.parse, True, hevc, night).result()
+                    out = self.cpu.run(build_glb, raws, f"{z}/{x}/{y} r3d", r3d.parse, True, hevc, night)
             if out is None:
                 raws = fetch_heights(z, lambda hs: self.map(
                     lambda k: self.client.tile_cached(region, x, y, z, k), hs))
                 t1 = time.perf_counter()
-                out = self.cpu.submit(build_glb, raws, f"{z}/{x}/{y}").result()
+                out = self.cpu.run(build_glb, raws, f"{z}/{x}/{y}")
             timing["fetch"], timing["build"] = (t1 - t0) * 1000, (time.perf_counter() - t1) * 1000
             os.makedirs(d, exist_ok=True)
             tmp = f"{path}.{threading.get_ident()}.tmp"
@@ -296,10 +370,9 @@ class Earth:
         path = os.path.join(d, f"{x}_{y}.bin")
         t0 = time.perf_counter()
         with self._lock(("shade", z, x, y, night)):
-            if os.path.exists(path) and not self.client.nocache:
-                block = open(path, "rb").read()
-            else:
-                block = self.cpu.submit(shade_block, raws, night).result()
+            block = None if self.client.nocache else cache.read(path)
+            if block is None:
+                block = self.cpu.run(shade_block, raws, night)
                 os.makedirs(d, exist_ok=True)
                 tmp = f"{path}.{threading.get_ident()}.tmp"
                 open(tmp, "wb").write(block)
@@ -310,29 +383,96 @@ class Earth:
     def night_image(self, kind, z, x, y):
         """夜景の画像（flyover/osm.py。OpenStreetMap のデータを OpenFreeMap から、夜の明るさを NASA の Black Marble から取る）。
         roads: Flyover のタイルの範囲の道路（アルファは夜の明るさ。cache/osm/night3/）、areas: 水面・商業地・線路・競技場
-        （cache/osm/areas2/）。どちらもズーム 13〜20。lights: 遠くの地面用の夜の明るさ（ズーム 0〜20、cache/osm/lights/）。
+        （cache/osm/areas3/）。どちらもズーム 13〜20。lights: 遠くの地面用の夜の明るさ（ズーム 0〜20、cache/osm/lights/）。
         roaddir: 道路の向きと横切る位置（車の流れと街灯の列用。ズーム 13〜20、cache/osm/roaddir4/。osm.OSM.direction）。
+        lamps: いちばん近い街灯までのずれと、建物の番号・種類・向き（ズーム 13〜20、cache/osm/lamps4/。osm.OSM.lamps）。
         範囲の外は None。"""
-        dirs = {"roads": ("night3", 13), "areas": ("areas2", 13), "lights": ("lights", 0), "roaddir": ("roaddir4", 13)}
+        dirs = {"roads": ("night3", 13), "areas": ("areas3", 13), "lights": ("lights", 0), "roaddir": ("roaddir4", 13),
+                "lamps": ("lamps4", 13)}
         name, zmin = dirs[kind]
         if not zmin <= z <= 20:
             return None
         path = os.path.join(self.cache_dir, "osm", name, str(z), f"{x}_{y}.png")
-        if os.path.exists(path):
-            return open(path, "rb").read()
+        b = cache.read(path)
+        if b is not None:
+            return b
         with self._lock(("night", kind, z, x, y)):          # 同じ画像を同時に頼まれても 1 回だけ作る
-            if os.path.exists(path):
-                return open(path, "rb").read()
-            with self._lock(("osm",)):
-                if self.osm is None:
-                    self.osm = osm.OSM(self.cache_dir)
-            out = {"roads": self.osm.image, "areas": self.osm.areas, "lights": self.osm.night_tile,
-                   "roaddir": self.osm.direction}[kind](z, x, y)
+            b = cache.read(path)
+            if b is not None:
+                return b
+            marble = self.osm.fetch(kind, z, x, y)
+            out = self.osm_cpu.run(_osm_image, kind, z, x, y, marble)
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = f"{path}.{threading.get_ident()}.tmp"
             open(tmp, "wb").write(out)
             os.replace(tmp, path)
             return out
+
+    def ways(self, x, y):
+        """車と電車を走らせる道路と線路（osm.ways。ズーム 14 のタイル x, y）の JSON。cache/osm/ways/ に置く"""
+        path = os.path.join(self.cache_dir, "osm", "ways", f"{x}_{y}.json")
+        b = cache.read(path)
+        if b is not None:
+            return b
+        self.osm.tile(x, y)
+        out = self.osm_cpu.run(_osm_ways, x, y)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        open(tmp, "wb").write(out)
+        os.replace(tmp, path)
+        return out
+
+    def rails(self, x, y, ready=False):
+        """線路の高さ（rails.heights。ズーム 14 のタイル x, y）の JSON。新しい Flyover を使わないなら None。
+        cache/rails/ に置く（Apple の版ごと）。ready なら、もう測ってあるものだけを返す（まだなら測らずに False）"""
+        if not self.r3d:
+            return None
+        path = os.path.join(self.cache_dir, "rails", f"{self.client.r3d_source()[1]}_{rails.VERSION}", f"{x}_{y}.json")
+        if ready and not os.path.exists(path):
+            return False
+        with self._lock(("rails", x, y)):
+            b = cache.read(path)
+            if b is None:
+                out = rails.heights(self.client, lambda *t: json.loads(self.ways(*t)), x, y,
+                                    lambda fn, items: list(self.slow.map(fn, items)),
+                                    lambda fn, *a: self.slow_cpu.submit(lambda: self.cpu.run(fn, *a)))
+                b = json.dumps(out, separators=(",", ":")).encode()
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = f"{path}.{threading.get_ident()}.tmp"
+                open(tmp, "wb").write(b)
+                os.replace(tmp, path)
+        return b
+
+    def carve(self, q):
+        """写真の 3D から切り出した電車（carve.carve。q は URL の値: a・b「緯度,経度」、L・W・H、keep・end・side・trim・z0・roof・bottom・nose・shift、mirror・half・fit、fill「z0,z1」、parts「名前:x0,x1,z0,z1;…」）。
+        切り出せなければ None。cache/carve/ に置く（Apple の版ごと）"""
+        if not self.r3d:
+            return None
+        keys = ("a", "b", "L", "W", "H", "keep", "end", "side", "trim", "mirror", "half", "fill", "parts", "z0", "roof", "bottom", "fit", "nose", "shift")
+        name = "&".join(f"{k}={q[k]}" for k in keys if q.get(k))
+        v = self.client.r3d_source()[1]
+        path = os.path.join(self.cache_dir, "carve", f"{v}_{carve.VERSION}_{hashlib.sha1(name.encode()).hexdigest()[:16]}.bin")
+        b = cache.read(path)
+        if b is not None:
+            return b or None
+        ll = lambda s: tuple(map(float, s.split(",")))
+        kw = {k: float(q[k]) for k in ("L", "W", "H", "trim", "z0", "roof", "bottom", "nose", "shift") if q.get(k)}
+        kw.update({k: q[k] for k in ("keep", "end", "side") if q.get(k)})
+        if q.get("fill"):
+            kw["fill"] = tuple(float(x) for x in q["fill"].split(","))
+        if q.get("parts"):     # 「名前:x0,x1,z0,z1;名前:…」
+            kw["parts"] = {n: tuple(float(x) for x in v.split(",")) for n, v in (it.split(":") for it in q["parts"].split(";"))}
+        with self._lock(("carve", name)):
+            b = cache.read(path)             # 待つ間にほかの要求が作った
+            if b is not None:
+                return b or None
+            out = carve.carve(self.client, ll(q["a"]), ll(q["b"]), half=q.get("half") == "1",
+                              mirror=q.get("mirror") == "1", fit=q.get("fit") == "1", **kw) or b""
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{threading.get_ident()}.tmp"
+        open(tmp, "wb").write(out)
+        os.replace(tmp, path)
+        return out or None
 
     def captured(self, z, x, y):
         """新しい Flyover の写真を撮った時刻（Unix 時刻）。なければ None。時刻はズーム 20 のタイルにしか
@@ -369,7 +509,9 @@ ROUTES = [
     (re.compile(r"/api/sat/(\d+)/(\d+)/(\d+)\.jpg"), "sat"),
     (re.compile(r"/api/terrain/(\d+)/(\d+)/(\d+)\.bin"), "terrain"),
     (re.compile(r"/api/captured/(\d+)/(\d+)/(\d+)"), "captured"),
-    (re.compile(r"/api/(roads|areas|lights|roaddir)/(\d+)/(\d+)/(\d+)\.png"), "night"),
+    (re.compile(r"/api/(roads|areas|lights|roaddir|lamps)/(\d+)/(\d+)/(\d+)\.png"), "night"),
+    (re.compile(r"/api/ways/(\d+)/(\d+)\.json"), "ways"),
+    (re.compile(r"/api/rails/(\d+)/(\d+)\.json"), "rails"),
 ]
 
 
@@ -426,6 +568,9 @@ def handler(earth):
                 if query.get("reset") == ["1"]:
                     net.reset_stats()
                 return self.send(200, json.dumps(net.stats_summary()).encode(), "application/json", cache=False)
+            if path == "/api/carve.bin":         # 写真の 3D から切り出した電車（高岡専用のビューア）
+                out = earth.carve({k: v[0] for k, v in query.items()})
+                return self.send(200 if out else 204, out or b"", cache=False)
             if path == "/api/search":
                 res = earth.search(query.get("q", [""])[0])
                 return self.send(200, json.dumps(res, ensure_ascii=False).encode(),
@@ -434,6 +579,14 @@ def handler(earth):
                 m = rx.fullmatch(path)
                 if not m:
                     continue
+                if kind == "ways":
+                    out = earth.ways(*map(int, m.groups()))
+                    return self.send(200, out, "application/json")
+                if kind == "rails":
+                    out = earth.rails(*map(int, m.groups()), query.get("ready") == ["1"])
+                    if out is False:
+                        return self.send(202, cache=False)
+                    return self.send(200 if out else 204, out or b"", "application/json", cache=False)
                 if kind == "night":
                     out = earth.night_image(m.group(1), *map(int, m.groups()[1:]))
                     return self.send(200, out, "image/png") if out else self.send(404)
@@ -471,6 +624,7 @@ def handler(earth):
 
 
 class Server(http.server.ThreadingHTTPServer):
+    request_queue_size = 128     # 既定の 5 では、ページを 2 つ開くと接続が断られ、スクリプトを読めずに真っ黒になることがあった
     daemon_threads = True
 
     def server_bind(self):
@@ -488,8 +642,10 @@ class Server(http.server.ThreadingHTTPServer):
 TILE_HOSTS = [f"127.0.0.{i}" for i in range(2, 18)]
 
 
-def serve(port=8000, cache_dir="cache", host="127.0.0.1", r3d=False):
+def serve(port=8000, cache_dir="cache", host="127.0.0.1", r3d=False, cache_limit=cache.LIMIT_GB):
     earth = Earth(cache_dir, r3d=r3d)
+    cache.watch(cache_dir, cache_limit)
+    threading.Thread(target=earth.osm.warm, daemon=True).start()
     make = handler(earth)
     for extra in TILE_HOSTS:
         try:

@@ -50,8 +50,25 @@ const CLOUD_FRAME = (() => {
 // どのモジュールにも入れる）、sky（fsSky の中で、L に太陽まで足したあとに入れる文）、shadowCS（影の地図を作る
 // 計算シェーダー）、genCS（ノイズを作る計算シェーダー）。keepApple が true なら、色合いが apple の間（fr.cam0.w が 1）は霧を
 // 前のまま（濃さ 0.03 /km と前の重ね方）にする（?light= のない昼の apple は Apple マップの色合いのまま変えない）
-function gpuCloudWGSL(coverage, hdr = false, keepApple = false) {
+function gpuCloudWGSL(coverage, hdr = false, keepApple = false, style = '') {
   const v3 = a => `vec3f(${a.map(x => x.toFixed(6)).join(', ')})`;
+  // 雲の見た目の組（?cloudstyle=）。既定は、Lovis Odin の Cloud Lab（https://github.com/lovisdotio/cloud-lab、WebGL 2 の雲）
+  // のような、日の当たる所が明るく、もこもこの間に影が入る積雲に寄せた値。takram は takram の既定のまま（前の見た目）。
+  // Cloud Lab はライセンスが書かれていないので、README に書かれた考え方（雲の中の光の届き方を覚えておく、何度も散らばる光を
+  // 段ごとに弱める、雲の形を大きなかたまりと削りで作る）と、引用の論文（Wrenninge 2015 など）だけを手がかりに、このビューアの
+  // 値を選んだ（コードは読んでも使ってもいない）。違い:
+  // - sun / sec: 太陽の方へ数える歩数と長さ。takram は 2 歩で 0.15 km ほどしか見ず、もこもこの間が暗くならなかった。
+  //   5 歩（歩幅を倍ずつ）で 4〜6 km 先まで見る（影の地図は 100 km を 512 画素で、細かい影は持てない）
+  // - dens / det: 低い雲の濃さと、細部のノイズで削る量。濃くして削りを弱め、雲のふちをぼやけた綿でなく、はっきりした面に
+  // - puff: 形のノイズを、もう 1 段細かく（1.5 /km。300〜600 m のこぶ）貼って削る。大きなかたまりの上に、カリフラワーの
+  //   ようなこぶが並ぶ
+  // - msA / msB: 何度も散らばる光の段ごとの量と、弱まりの割合（Wrenninge の考え方。takram は 0.5 と 0.5）。量を残し、
+  //   弱まりを早く小さくして、雲の中まで明るく
+  // - amb: 空の光の強さ（雲の下側と影の側が暗い灰色に沈まないよう）
+  const S = style === 'takram'
+    ? { sun: 2, sec: 0.1, dens: 0.2, det: 1.0, puff: 0.0, msA: 0.5, msB: 0.5, amb: 1.0 }
+    : { sun: 5, sec: 0.6, dens: 0.5, det: 0.6, puff: 0.4, msA: 0.6, msB: 0.35, amb: 1.5 };
+  const f = x => x.toFixed(4);
   const fns = /* wgsl */`
 // ---------------------------------------------------------------- 決まった値（takram の既定。長さは km）
 const CL_COVERAGE = ${coverage.toFixed(4)};
@@ -60,9 +77,9 @@ const CL_MIN_LAYER = vec4f(0.75, 1.0, 7.5, 0.0);
 const CL_LAYER_H = vec4f(0.65, 1.2, 0.5, 1.0);
 const CL_MASK = vec4f(1.0, 1.0, 1.0, 0.0);
 const CL_SHADOW_MASK = vec4f(1.0, 1.0, 0.0, 0.0);   // 影の地図に入れる層
-const CL_DENSITY_SCALE = vec4f(0.2, 0.2, 0.003, 0.0);
+const CL_DENSITY_SCALE = vec4f(${f(S.dens)}, ${f(S.dens)}, 0.003, 0.0);
 const CL_SHAPE_AMOUNT = vec4f(1.0, 1.0, 0.4, 0.0);
-const CL_DETAIL_AMOUNT = vec4f(1.0, 1.0, 0.0, 0.0);
+const CL_DETAIL_AMOUNT = vec4f(${f(S.det)}, ${f(S.det)}, 0.0, 0.0);
 const CL_SHAPE_BIAS = vec4f(0.35);
 const CL_FILTER_W = vec4f(0.6, 0.6, 0.5, 0.6);
 const CL_MIN_H = 0.75;
@@ -86,9 +103,9 @@ const CL_MIN_STEP = 0.1;             // [km]
 const CL_MAX_STEP = 1.0;
 const CL_MAX_RAY = 100.0;
 const CL_STEP_SCALE = 1.01;
-const CL_SUN_ITER = 2;
+const CL_SUN_ITER = ${S.sun};
 const CL_GROUND_ITER = 1;
-const CL_SEC_STEP = 0.1;
+const CL_SEC_STEP = ${f(S.sec)};
 const CL_SEC_SCALE = 2.0;
 const CL_OCTAVES = 8;
 const CL_SL_MAX = 100.0;          // 光芒を調べる距離の上限 [km]
@@ -168,6 +185,9 @@ fn clSampleMedia(w: ClWeather, p: vec3f, uv: vec2f, mip: f32, jitter: f32) -> Cl
            * dot(density, remapC4(w.hf, vec4f(0.3), vec4f(0.0)));
   let shape = textureSampleLevel(clShape, clSamp, fract((p + turb) * CL_SHAPE_REPEAT), 0.0).r;
   density = remapC4(density, vec4f(1.0 - shape) * CL_SHAPE_AMOUNT, vec4f(1.0));
+${S.puff > 0 ? `  // こぶ: 形のノイズをもう 1 段細かく貼って削る（低い雲だけ。ずらして、大きな形のノイズと模様がそろわないように）
+  let puff = textureSampleLevel(clShape, clSamp, fract((p + turb) * 1.5 + vec3f(0.37, 0.71, 0.13)), 0.0).r;
+  density = remapC4(density, vec4f(1.0 - puff) * ${f(S.puff)} * vec4f(1.0, 1.0, 0.0, 0.0), vec4f(1.0));` : ''}
   if (mip * 0.5 + (jitter - 0.5) * 0.5 < 0.5) {
     let detail = textureSampleLevel(clDetail, clSamp, fract((p + turb) * CL_DETAIL_REPEAT), 0.0).r;
     // 上はもこもこ、下はすじ状
@@ -250,7 +270,7 @@ fn clMultiScatter(od: f32, c: f32) -> f32 {
   var s = 0.0;
   for (var i = 0; i < CL_OCTAVES; i++) {
     s += k.x * exp(-od * k.y) * clPhase(c, k.z);
-    k *= 0.5;
+    k *= vec3f(${f(S.msA)}, ${f(S.msB)}, 0.5);
   }
   return s;
 }
@@ -306,11 +326,15 @@ fn clMarch(o: vec3f, v: vec3f, nf: vec2f, cosT: f32, jitter: f32, startTexels: f
       let sunI = mix(lt.sunMin, lt.sunMax, a);
       let skyI = mix(lt.skyMin, lt.skyMax, a);
       let nrm = normalize(p);
-      // 太陽の方へ数歩（影の地図にない細かい所）。その先は影の地図から
-      var srd = 0.0;
-      var od = clMarchOD(p, sun, CL_SUN_ITER, mip, jitter, &srd);
-      if (h < CL_SHADOW_TOP) { od += clShadowOD(p, srd); }
-      var radiance = sunI * clMultiScatter(od, cosT);
+      // 太陽の方へ数歩（影の地図にない細かい所）。その先は影の地図から。日が沈んで太陽の光がないときは数えない
+      // （夕暮れと夜に、太陽の方へ数える分だけ重くなっていた）
+      var radiance = vec3f(0.0);
+      if (max(sunI.x, max(sunI.y, sunI.z)) > 1e-6) {
+        var srd = 0.0;
+        var od = clMarchOD(p, sun, CL_SUN_ITER, mip, jitter, &srd);
+        if (h < CL_SHADOW_TOP) { od += clShadowOD(p, srd); }
+        radiance = sunI * clMultiScatter(od, cosT);
+      }
       // 地面の照り返し（低い所の近くの雲だけ）
       if (h < CL_SHADOW_TOP && mip < 0.5) {
         var gd = 0.0;
@@ -324,7 +348,7 @@ fn clMarch(o: vec3f, v: vec3f, nf: vec2f, cosT: f32, jitter: f32, startTexels: f
       let cityK = fr.sunP.y * (0.4 + 0.6 * fr.sunP.y) * fr.sunP.z;
       radiance += vec3f(0.42, 0.38, 0.36) * cityK * cityFade * (1.0 - a) * (1.0 - a);
       // 空の光（上ほど多い、大まかな近似）
-      radiance += skyI / (4.0 * PI) * dot(w.hf * 0.5 + 0.5, m.weight);
+      radiance += ${f(S.amb)} * skyI / (4.0 * PI) * dot(w.hf * 0.5 + 0.5, m.weight);
       radiance *= m.scattering;
       // powder（雲の縁が少し暗くなる）
       radiance *= 1.0 - 0.8 * exp(-m.extinction * 0.15);

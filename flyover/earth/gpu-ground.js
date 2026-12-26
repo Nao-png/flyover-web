@@ -201,7 +201,10 @@ function selectGround(vp, H, aspect) {
     t.bounds();
     if (sphereOut(planes, sub(t.center, camPos), t.radius)) return false;
     if (t.z >= 4) {         // 地平線の向こう
-      if (!t.corners.some(p => len(sub(p, camPos)) < hz + t.radius * 0.5 + 2000 || dot(norm(p), sub(camPos, p)) > 0)) return false;
+      // 高い山は海の高さの地平線より先でも頭が見えるので、タイルのいちばん高い所が地平線から出る距離 √(2 x 地球の半径 x 高さ)
+      // だけ先まで見る（水平に近く見ると、遠くの山が消えていた）
+      const top = Math.sqrt(Math.max(t._range[1], 0) * 2 * A);
+      if (!t.corners.some(p => len(sub(p, camPos)) < hz + top + t.radius * 0.5 + 2000 || dot(norm(p), sub(camPos, p)) > 0)) return false;
     }
     return true;
   };

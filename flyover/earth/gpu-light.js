@@ -45,8 +45,13 @@ function gpuLightWGSL(o) {
     if (conf <= 0.0) { return vec2f(0.0); }
     return vec2f(clamp((ss / ws) / max(sl / wl, 1e-4), 0.0, 1.0), conf);
   }
+  // 植物の色らしさ（0〜1。青より赤や緑が強い色）
+  fn vegOf(c: vec3f) -> f32 {
+    let m = max(c.r, c.g);
+    return smoothstep(0.08, 0.3, (m - c.b) / max(m, 0.02));
+  }
   fn lightLin(c: vec3f, lit0: f32, n: vec3f) -> vec3f {
-    let lit = clamp(lit0, 0.0, 1.0);
+    var lit = clamp(lit0, 0.0, 1.0);
     ${light.check ? 'return vec3f(lit);' : ''}
     let east = u.east.xyz;
     let north = u.north.xyz;
@@ -56,6 +61,8 @@ function gpuLightWGSL(o) {
     if (u.sun0.w > 0.5) {
       let s0 = normalize(east * u.sun0.x + north * u.sun0.y + up * u.sun0.z);
       k = clamp(dot(n, s0) / u.sun0.z, 0.25, 2.0);
+      // 撮ったときの太陽に背を向けた面は、必ず日かげ（日の当たり方の画像は、壁のふちや細い筋で日なたがにじむ）
+      if (shMode > 0u) { lit *= smoothstep(-0.05, 0.1, dot(n, s0)); }
     }
     // 影を取り除いた色。日かげは日なたの R 0.10・G 0.15・B 0.17 倍ほどに写っている（SHADE）。ただし写真の日かげがそれより
     // 明るい所（ビルの谷間の壁など。まわりの壁の照り返し）では、その倍率で割ると白く飛ぶ（丸の内の壁で、日かげは日なたの
@@ -63,19 +70,38 @@ function gpuLightWGSL(o) {
     // 割る値をそこまで上げる
     let shade = vec3f(0.10, 0.15, 0.17);
     let litDiv = mix(shade, vec3f(1.0), k);
-    var shadeDiv = shade;
+    // 壁（立った面）の日かげは、地面や向かいの壁の照り返しで、地面の日かげより明るく写る。割る値の元を、壁ほど日なたに
+    // 寄せる（木のスプラットは今までどおり）
+    var wall = 1.0 - abs(dot(n, up));
+    var veg = 0.0;
+    if (shMode == 0u) { veg = vegOf(c); wall *= 1.0 - veg; }
+    let base = mix(shade, vec3f(1.0), 0.3 * wall);
+    var shadeDiv = base;
     if (lit < 0.99 && shMode > 0u) {
       let est = localShade();
       if (est.y > 0.0) {
         let yS = dot(shade, LUMA);
         let yL = dot(litDiv, LUMA);
-        let t = clamp((est.x * yL - yS) / max(yL - yS, 1e-3), 0.0, 1.0) * est.y;
-        shadeDiv = mix(shade, litDiv, t);
+        let t = clamp((est.x * yL - yS) / max(yL - yS, 1e-3), 0.0, 1.0);
+        shadeDiv = mix(base, mix(shade, litDiv, t), est.y);
       }
     }
     // 夜は割る値を 0.35 より小さくしない（夜の弱い光で、日かげの JPEG のノイズや色むらが浮き出ないよう）
     ${NIGHT ? 'shadeDiv = max(shadeDiv, vec3f(0.35));' : ''}
-    let albedo = pow(c, vec3f(2.2)) / mix(shadeDiv, litDiv, lit);
+    var div = mix(shadeDiv, litDiv, lit);
+    // 取り除いた後の色が、ふつうの壁の明るさ（反射率 0.45）を超えないところまで、割る値を上げる。メッシュはまわりの写真の
+    // 平均、スプラットは自分の色で決める。スプラットは壁の上にも重なっていて、まわりの写真を見られない（localShade が使えない）
+    // ので、前は壁と違う強さで影を取り除き、壁に白いまだらが出ていた
+    {
+      var yA: f32;
+      if (shMode == 0u) { yA = dot(pow(c, vec3f(2.2)), LUMA) * (1.0 - veg); }
+      else if (shMode == 2u) { yA = pow(textureSampleLevel(tex, samp, shUV, 4.0).r, 2.2); }
+      else { yA = dot(pow(textureSampleLevel(tex, samp, shUV, 4.0).rgb, vec3f(2.2)), LUMA); }
+      let need = min(yA / 0.45, 1.0);
+      let yD = dot(div, LUMA);
+      if (need > yD) { div = mix(div, vec3f(1.0), (need - yD) / (1.0 - yD)); }
+    }
+    let albedo = pow(c, vec3f(2.2)) / div;
     let sunE = normalize(east * ${f4(sunENU[0])} + north * ${f4(sunENU[1])} + up * ${f4(sunENU[2])});
     let sky = 0.65 + 0.35 * dot(n, up);
     let L = fr.lsky.xyz * sky${light.sun ? ' + fr.lsun.xyz * max(dot(n, sunE), 0.0) * sunVis' : ''};
@@ -86,9 +112,7 @@ function gpuLightWGSL(o) {
   // 森の地面のメッシュは、上から撮った木の写真で、木の陰で多くが日かげになっている。そのまま日かげを取り除くと 6〜10 倍に
   // 明るくなり、その上に描く木（スプラット）より明るく浮いて見えた。日かげの壁や道は空の光で青っぽく写るので、0 のまま
   fn meshLit(c: vec3f, lit: f32) -> f32 {
-    let m = max(c.r, c.g);
-    let veg = smoothstep(0.08, 0.3, (m - c.b) / max(m, 0.02));
-    return max(lit, veg * 0.85);
+    return max(lit, vegOf(c) * 0.85);
   }`;
   })();
   return LIGHT_WGSL;

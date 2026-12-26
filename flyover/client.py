@@ -25,6 +25,7 @@ iOS 27 の新しい Flyover（style 98、R3D）は、iOS 27 として要求し�
 import asyncio
 import base64
 import contextlib
+import contextlib
 import hashlib
 import math
 import os
@@ -44,7 +45,7 @@ except ImportError:
 import requests
 import requests.adapters
 
-from . import c3mm
+from . import cache, c3mm
 
 MANIFEST_URL = ("https://gspe35-ssl.ls.apple.com/geo_manifest/dynamic/config?application=geod"
                 "&application_version=1&country_code=US&hardware=MacBookPro11,2&os=osx"
@@ -153,7 +154,10 @@ class Net:
     回線（手元では 50〜65 Mbps）は Flyover のタイルだけで埋まる。地形と衛星画像（lane="ground"）は
     別の接続で取るが、Flyover のタイル（lane="bulk"）を BUSY 本以上取っている間は、同時に GROUND_BUSY
     本までに絞る。地面の画像の多くは 3D の街の下に隠れるので、先に街に回線を回すほうが早くきれいに
-    なる（絞らないと、見えている街の読み込みが 3 秒ほど遅れる）。"""
+    なる（絞らないと、見えている街の読み込みが 3 秒ほど遅れる）。
+
+    裏で測るためのタイル（lane="back"。線路の高さを測るズーム 20 のタイルで、初めての場所では数百枚になる）は、
+    地面と同じ接続で取り、bulk を取っている間は同時に BACK_BUSY 本までにする（turn）。"""
 
     CONNECTIONS = 4        # HTTP/2 の接続の数
     STREAMS = 90           # 1 本の接続で同時に出す要求の数（Apple の上限は 100 本）
@@ -161,6 +165,8 @@ class Net:
     TRIES = 3              # 同じ要求を出す本数の上限
     BUSY = 16              # Flyover のタイルをこれ以上取っている間は、
     GROUND_BUSY = 4        # 地形と衛星画像はこれだけしか並べない
+    BACK_BUSY = 2          # Flyover のタイルを取っている間は、裏のもの（lane="back"）はこれだけしか並べない
+    QUIET = 0.5            # Flyover のタイルを取り終えてからこれだけたったら、裏のものをまとめて取る [秒]
 
     def __init__(self, http=None):
         import httpx
@@ -176,7 +182,8 @@ class Net:
         self.last_ok = [0.0] * len(self.http)      # 最後に応答が返った時刻（loop.time()）
         self.slots = [asyncio.Semaphore(self.STREAMS) for _ in self.http]
         self.errors = (httpx.TransportError,)
-        self.active = {"bulk": 0, "ground": 0}     # lane ごとの要求の数（出し直しは数えない）
+        self._back, self._back_cv, self._bulk_at = 0, threading.Condition(), 0.0   # 裏のものの数と、最後に bulk を取り終えた時刻
+        self.active = {"bulk": 0, "ground": 0, "back": 0}     # lane ごとの要求の数（出し直しは数えない）
         self._ground_ready = None                  # ground の要求を待たせたときに起こす合図（イベントループの中で初めて作る）
         # 取り方の設定（earth.py の /api/netconfig で変えられる。比べる用）: hedge: もう 1 本出すまで [秒]、hedge_below:
         # 出ている要求がこれより少ないときだけ、遅れたものをもう 1 本出す（0 なら数を見ない）、limit: 全部の接続で同時に
@@ -233,12 +240,27 @@ class Net:
 
     def get(self, make_url, method="GET", lane="bulk"):
         """make_url() の URL を GET した応答。URL は要求を出すたびに作る（認証を付け直す）。
-        lane は "ground"（最初の接続を使う）か "bulk"（残りの接続を使う）。"""
+        lane は "ground"・"back"（最初の接続を使う）か "bulk"（残りの接続を使う）。"""
         return asyncio.run_coroutine_threadsafe(self._get(make_url, method, lane), self.loop).result()
+
+    @contextlib.contextmanager
+    def turn(self, alone=False):
+        """裏のものを取る番を待つ（lane="back"。呼んだスレッドを止める）。alone なら、bulk を取り終えるまで 1 つも取らない。"""
+        quiet = lambda: not self.active["bulk"] and time.monotonic() - self._bulk_at > self.QUIET
+        with self._back_cv:
+            while (alone or self._back >= self.BACK_BUSY) and not quiet():
+                self._back_cv.wait(0.1)
+            self._back += 1
+        try:
+            yield
+        finally:
+            with self._back_cv:
+                self._back -= 1
+                self._back_cv.notify()
 
     def _lane(self, lane):
         n = len(self.http)
-        return [0] if n == 1 or lane == "ground" else list(range(1, n))
+        return [0] if n == 1 or lane != "bulk" else list(range(1, n))
 
     def _pick(self, lane, avoid=()):
         """その lane でいちばん空いている接続（avoid のものは、ほかになければ使う）。"""
@@ -323,6 +345,8 @@ class Net:
             raise
         finally:
             self.active[lane] -= 1
+            if lane == "bulk":
+                self._bulk_at = time.monotonic()
             if self._ground_ready is not None and (self.active["bulk"] < self.BUSY or self.active["ground"] < self.GROUND_BUSY):
                 self._ground_ready.set()
 
@@ -476,13 +500,15 @@ class Client:
         データのないタイルは .empty を置いて覚えておく。同じタイルを同時に頼まれたら 1 回だけ取る。"""
         d = os.path.join(self.cache_dir, "c3m", f"{region['region']}_{region['version']}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.c3m")
-        if os.path.exists(path):
-            return open(path, "rb").read()
+        b = cache.read(path)
+        if b is not None:
+            return b
         if os.path.exists(path + ".empty"):
             return None
         with self._tile_lock(("c3m", region["region"], region["version"], z, x, y, h)):
-            if os.path.exists(path):
-                return open(path, "rb").read()
+            b = cache.read(path)
+            if b is not None:
+                return b
             if os.path.exists(path + ".empty"):
                 return None
             b = self.tile(region, x, y, z, h)
@@ -524,10 +550,11 @@ class Client:
                     del self._indexes[next(iter(self._indexes))]
         if not known:
             self._prefetch_neighbors(*key)
-        return index.heights.get((z, x, y), []) if index else []
+        return index.get((z, x, y), []) if index else []
 
     def _prefetch_neighbors(self, iz, ix, iy):
-        """初めて読んだ目録の東西南北の 4 枚を、別のスレッドで先に読んでおく（カメラを動かしたときに目録を待たない）。"""
+        """初めて読んだ目録の東西南北の 4 枚を、別のスレッドで先に読んでおく（カメラを動かしたときに目録を待たない）。
+        見えているタイルを取っている間は待つ（Net.turn）。"""
         lim = (1 << iz) - 1
         nbrs = [(iz, nx, ny) for nx, ny in ((ix - 1, iy), (ix + 1, iy), (ix, iy - 1), (ix, iy + 1))
                 if 0 <= nx <= lim and 0 <= ny <= lim]
@@ -548,11 +575,11 @@ class Client:
             try:
                 with self._index_lock:
                     lock = self._index_locks.setdefault(nk, threading.Lock())
-                with lock:
+                with self._net.turn(alone=True), lock:
                     with self._index_lock:
                         if nk in self._indexes:
                             return
-                    idx = self._load_index(*nk)
+                    idx = self._load_index(*nk, lane="back")
                     with self._index_lock:
                         self._indexes[nk] = idx
                         while len(self._indexes) > 32:
@@ -566,14 +593,13 @@ class Client:
         for nk in todo:
             pool.submit(_run, nk)
 
-    def _load_index(self, z, x, y):
-        """目録 1 枚（cache/style100/<版>/ に保存する）。データのない所は None。"""
+    def _load_index(self, z, x, y, lane="bulk"):
+        """目録 1 枚の、タイル -> データのある高さ区分の並び（c3mm.heights。cache/style100/<版>/ に保存する）。データのない所は None。"""
         url, v = self._r3d_index
         path = os.path.join(self.cache_dir, f"style{STYLE_R3D_INDEX}", str(v), str(z), f"{x}_{y}.c3mm")
-        if os.path.exists(path):
-            b = open(path, "rb").read()
-        else:
-            r = self._get(f"{url}?style={STYLE_R3D_INDEX}&v={v}&x={x}&y={y}&z={z}")
+        b = cache.read(path)
+        if b is None:
+            r = self._get(f"{url}?style={STYLE_R3D_INDEX}&v={v}&x={x}&y={y}&z={z}", lane=lane)
             if r.status_code in (204, 404):
                 b = b""
             else:
@@ -581,35 +607,43 @@ class Client:
                 b = r.content
             os.makedirs(os.path.dirname(path), exist_ok=True)
             _write(path, b)
-        return c3mm.Index(b) if b else None
+        return c3mm.heights(b) if b else None
 
-    def r3d_tile(self, region, x, y, z, h):
+    def r3d_tile(self, region, x, y, z, h, lane="bulk"):
         """R3D（style 98）のバイト列。データのないタイルは None。"""
         url, v = self.r3d_source()
-        r = self._get(f"{url}?style={STYLE_R3D}&v={v}&region={region['region']}&x={x}&y={y}&z={z}&h={h}")
+        r = self._get(f"{url}?style={STYLE_R3D}&v={v}&region={region['region']}&x={x}&y={y}&z={z}&h={h}", lane=lane)
         if r.status_code in (204, 404):
             return None
         r.raise_for_status()
         return r.content or None
 
-    def r3d_tile_cached(self, region, x, y, z, h):
+    def r3d_tile_cached(self, region, x, y, z, h, lane="bulk"):
         """r3d_tile と同じだが、cache/r3d/<region>_<style 98 の版>/ に保存し、次からはそれを使う。
         同じタイルを同時に頼まれたら 1 回だけ取る。"""
         url, v = self.r3d_source()
         d = os.path.join(self.cache_dir, "r3d", f"{region['region']}_{v}")
         path = os.path.join(d, f"{z}_{x}_{y}_{h}.r3d")
         if not self.nocache:
-            if os.path.exists(path):
-                return open(path, "rb").read()
+            b = cache.read(path)
+            if b is not None:
+                return b
             if os.path.exists(path + ".empty"):
                 return None
+        if lane == "back":              # 番を待ってから鍵を取る（鍵を持って待つと、見えているタイルまで待たせる）
+            with self._net.turn():
+                return self._r3d_tile_locked(region, x, y, z, h, d, path, v, lane)
+        return self._r3d_tile_locked(region, x, y, z, h, d, path, v, lane)
+
+    def _r3d_tile_locked(self, region, x, y, z, h, d, path, v, lane):
         with self._tile_lock(("r3d", region["region"], v, z, x, y, h)):
             if not self.nocache:
-                if os.path.exists(path):
-                    return open(path, "rb").read()
+                b = cache.read(path)
+                if b is not None:
+                    return b
                 if os.path.exists(path + ".empty"):
                     return None
-            b = self.r3d_tile(region, x, y, z, h)
+            b = self.r3d_tile(region, x, y, z, h, lane)
             os.makedirs(d, exist_ok=True)
             _write(path + ".empty" if b is None else path, b or b"")
             return b
@@ -619,11 +653,13 @@ class Client:
         1 回だけ取る（前は同じ地形のタイルを 2 つのスレッドが取り、Windows では保存の置き換えがぶつかって失敗した）。"""
         v = self.manifest.versions.get(style, 0)
         path = os.path.join(self.cache_dir, f"style{style}", str(v), str(z), f"{x}_{y}.{ext}")
-        if os.path.exists(path):
-            return open(path, "rb").read() or None
+        b = cache.read(path)
+        if b is not None:
+            return b or None
         with self._tile_lock((style, v, z, x, y)):
-            if os.path.exists(path):
-                return open(path, "rb").read() or None
+            b = cache.read(path)
+            if b is not None:
+                return b or None
             url = f"{self.manifest.styles[style]}?style={style}&z={z}&x={x}&y={y}&v={v}"
             r = self._get(url, lane="ground")
             if r.status_code == 404:

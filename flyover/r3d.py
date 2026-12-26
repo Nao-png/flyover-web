@@ -1157,16 +1157,16 @@ def captured_time(data, sec=None):
     return t if 1e9 < t < 4e9 else None
 
 
-def parse(data):
+def parse(data, trees=True):
     """R3D を読んで、c3m.parse と同じ形（テクスチャごとの材質と、メッシュ）で返す。メッシュは本体（種類 0）と、
-    あれば範囲の端の帯（4）と面（3）。"""
+    あれば範囲の端の帯（4）と面（3）。trees=False なら、木などのスプラットは読まない（メッシュだけ要るとき。3 割ほど速い）。"""
     sec = sections(data)
     a, _ = sec[(2, 1)]
     d = struct.unpack_from("<12d", data, a)
     rot, trans = np.array(d[:9]).reshape(3, 3), np.array(d[9:12])
     captured = captured_time(data, sec)
     splats = None
-    if (1, 3) in sec:
+    if trees and (1, 3) in sec:
         # スプラットを読み違えたとき（今のところ手元のタイルでは起きない）に備える。
         # 読めなければスプラットだけ省き、メッシュは使う
         a, z = sec[(1, 3)]
