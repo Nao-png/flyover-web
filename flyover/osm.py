@@ -12,8 +12,10 @@ geometry は (命令 | 回数 << 3) と、ジグザグにした座標の差の�
 import io
 import math
 import os
+import struct
 import threading
 import time
+import zlib
 
 import httpx
 
@@ -37,6 +39,22 @@ ROADS = {
 # 夜に投光器で照らされる範囲（層, 種類） -> 明るさ 0〜255。港の埠頭や工場の構内（landuse の industrial）と、空港の
 # エプロン（aeroway の apron）。上空から見た夜景では、橙の塊に見える
 AREAS = {("landuse", "industrial"): 160, ("aeroway", "apron"): 255}
+# 夜に店先が明るい店（poi 層の class） -> 重み。地図の商業地（landuse）は塗られていない街が多い（渋谷駅のまわりのズーム 14 の
+# タイル 1 枚で 3 か所だけ。店は 2,000 か所以上ある）ので、店の集まり具合でも店先とネオンの明るさを決める（OSM.areas）
+SHOPS = {**dict.fromkeys(("shop", "grocery", "fast_food", "clothing_store", "bar", "beer", "restaurant", "cafe", "alcohol_shop",
+                          "bakery", "ice_cream", "music", "cinema", "theatre", "pharmacy", "fuel"), 1.0),
+         **dict.fromkeys(("hairdresser", "laundry", "butcher", "lodging", "car", "bank"), 0.5)}
+SHOP_SIGMA = 14               # 1 つの店が明るくする広がり [m]
+# 街灯（OSM.lamps）: 道路の種類 -> (間隔 [m], 両側か)。私道や駐車場の通路（service）には置かない
+LAMPS = {"motorway": (40, True), "trunk": (30, True), "primary": (30, True), "secondary": (32, True), "tertiary": (34, True),
+         "minor": (34, False), "busway": (34, False), "bus_guideway": (34, False)}
+# 橙のナトリウム灯が残っている割合。道路照明の LED 化率は、2023 年度に高速道路会社で 45%、自治体で 56%（国土交通省「道路分野の
+# 脱炭素化政策集 ver.2.0」）で、2030 年度までに国と高速は 100% が目標。2026 年の残りを見積もった値（細い道の防犯灯はほとんど白い LED）
+SODIUM = {"motorway": 0.4, "trunk": 0.35, "primary": 0.3, "secondary": 0.25, "tertiary": 0.2}
+LAMP_REACH = 16               # 街灯の光が届く長さ [m]。画像に入れるずれの範囲でもある（gpu-night.js の LAMP_REACH と同じ）
+LAMP_MARGIN = 24              # 街灯の画像を、タイルの外側へ広げる幅 [m]（gpu-night.js の LAMP_MARGIN と同じ）
+HOUSE_REACH = 8               # 建物の輪郭から、この長さ [m] まで外側も、その建物とみなす（Flyover の壁は地図の輪郭と数 m ずれる）
+HOUSE_AREAS = (60, 120, 250, 600, 1500, 4000, 12000)     # 建物の広さの区切り [m²]（0〜7 の 8 段）
 # 車が左側を走る国と地域のおおよその範囲（緯度の南端, 北端, 経度の西端, 東端）。Flyover のある所を中心に、四角で大まかに
 # （国境の近くは外れることがある）。日本、英国とアイルランド、オーストラリア、ニュージーランド、インドのあたり、タイ、
 # マレーシア・シンガポール・インドネシア、香港、南アフリカのあたり
@@ -184,8 +202,180 @@ def roads(data):
     return extent, out, areas
 
 
+def road_names(data):
+    """ベクタータイルのバイト列 -> 関数(種類, 線) -> その道路の番号か名前（なければ None）。道路の層には名前がないので、名前の層
+    （transportation_name）の線の近く（15 m ほど）を通る点の多数決で決める"""
+    near = {}
+    for _, tags, typ, lines in features(data, ("transportation_name",))[1]:
+        key = tags.get("ref") or tags.get("name")
+        if typ != 2 or not key or tags.get("subclass") == "junction":
+            continue
+        for ln in lines:
+            for x, y in _along(ln, 16):
+                near.setdefault((tags.get("class"), int(x // 24), int(y // 24)), key)
+
+    def find(cls, ln):
+        votes = {}
+        for x, y in _along(ln, 48):
+            for i, j in ((0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)):
+                key = near.get((cls, int(x // 24) + i, int(y // 24) + j))
+                if key:
+                    votes[key] = votes.get(key, 0) + 1
+                    break
+        return max(votes, key=lambda k: (votes[k], k)) if votes else None
+    return find
+
+
+def _along(ln, step):
+    """線の上の点を step おきに"""
+    for (x0, y0), (x1, y1) in zip(ln, ln[1:]):
+        k = max(1, int(math.hypot(x1 - x0, y1 - y0) / step))
+        for i in range(k):
+            yield x0 + (x1 - x0) * i / k, y0 + (y1 - y0) * i / k
+
+
+def lamps(data, n, tx, ty):
+    """ベクタータイルのバイト列 -> (extent, 街灯の配列（1 行に x, y（タイルの座標）と種類）)。n はそのズームのタイルの数、
+    tx と ty はタイルの番号。街灯は道路の端の 0.5 m 外（歩道）に、LAMPS の間隔で並べる（両側なら半分ずらす）。
+    ほかの道路の上（交差点）と、ほかの街灯から 9 m より近い所には置かない。種類: 1 白・細い道、2 橙・細い道、3 白・太い道、
+    4 橙・太い道（橙はナトリウム灯。割合は SODIUM。東京の夜の空撮（2023 年）では、橙は国道や高速の 1 本にずっと続き、
+    まわりの道は白かったので、番号か名前が同じ道は 16 km 四方の中で同じ色にする）、5 白・橋、6 橙・橋（橋と高架は路面の内側に置く。外側では下の水面や
+    地面の上になる）"""
+    import numpy as np
+    from PIL import Image, ImageDraw
+
+    extent, rs, _ = roads(data)
+    m = extent * n / (CIRC * math.cos(math.atan(math.sinh(math.pi * (1 - 2 * (ty + 0.5) / n)))))     # 1 m が座標でいくつか
+    # 道路の上かどうかの画像（1 画素 0.5 m ほど）。線はタイルの外へも少しはみ出しているので、その分も描く
+    pad, k = 80 * extent // 4096, 4096 / extent
+    size = int((extent + 2 * pad) * k)
+    mask = Image.new("L", (size, size), 0)
+    d = ImageDraw.Draw(mask)
+    for cls, _, lines in rs:
+        for ln in lines:
+            if cls in LAMPS and len(ln) >= 2:
+                d.line([((x + pad) * k, (y + pad) * k) for x, y in ln], fill=1, width=max(1, round(ROADS[cls][0] * m * k)), joint="curve")
+    mask = np.asarray(mask)
+    out, near = [], {}
+    cell = 9 * m
+    name = road_names(data)
+    for cls, bridge, lines in sorted((r for r in rs if r[0] in LAMPS), key=lambda r: -ROADS[r[0]][1]):     # 太い道から
+        gap, both = LAMPS[cls]
+        major = ROADS[cls][1] >= 215
+        off = (ROADS[cls][0] / 2 + (-0.8 if bridge else 0.5)) * m
+        for ln in lines:
+            seed = (int(ln[0][0]) * 73856093 ^ int(ln[0][1]) * 19349663) % 1000 / 1000
+            key = name(cls, ln)
+            if key:
+                seed = zlib.crc32(f"{key} {tx >> 3} {ty >> 3}".encode()) % 1000 / 1000
+            kind = 1 + (seed < SODIUM.get(cls, 0.1)) + (4 if bridge else 2 * major)
+            at = gap * m * 0.5
+            i = 0
+            for (x0, y0), (x1, y1) in zip(ln, ln[1:]):
+                L = math.hypot(x1 - x0, y1 - y0)
+                while L > 0 and at <= L:
+                    ux, uy = (x1 - x0) / L, (y1 - y0) / L
+                    side = -1 if both and i % 2 else 1
+                    x, y = x0 + ux * at - uy * off * side, y0 + uy * at + ux * off * side
+                    i += 1
+                    at += gap * m / (2 if both else 1)
+                    px, py = int((x + pad) * k), int((y + pad) * k)
+                    if not (0 <= px < size and 0 <= py < size) or (mask[py, px] and not bridge):
+                        continue
+                    cx, cy = int(x // cell), int(y // cell)
+                    if any(math.hypot(a - x, b - y) < cell for i1 in (-1, 0, 1) for j1 in (-1, 0, 1)
+                           for a, b in near.get((cx + i1, cy + j1), ())):
+                        continue
+                    near.setdefault((cx, cy), []).append((x, y))
+                    out.append((x, y, kind))
+                at -= L
+    return extent, np.array(out, np.float64).reshape(-1, 3)
+
+
+def houses(data, n, tx, ty):
+    """ベクタータイルのバイト列 -> (extent, [(外側の輪, [穴の輪], 範囲, (番号, 種類, 向き)), ...])。広い建物から順（重なれば小さい
+    ほうを上に描く）。夜の窓を建物ごとにそろえるためのもの（gpu-night.js）。
+    番号: 0〜255。輪郭の範囲の世界の座標から決めるので、どのズームの Flyover のタイルでも、となりのズーム 14 のタイルから見ても
+    同じ（タイルの境で切られた大きな建物だけは違う。地図の ID は、何棟もまとめて 1 つなので使えない）。
+    種類: (番号の続き 0〜5 * 8 + 広さの段) * 5 + 外廊下の向き（0 なし、1 向きの方向、2 そこから左へ 90°、3 と 4 はその反対側）。
+    外廊下は、細長い建物の長い壁のうち北側（南北に長ければ東か西）に、半分の建物だけ。
+    向き: 1〜127 で、壁の向き（東から北へ 0〜90°）。輪郭の辺の向きを長さで重み付けして平均する。
+    高さは、日本の地図ではほとんどが仮の値（5 m）なので使わない"""
+    extent, fs = features(data, ("building",))
+    m = extent * n / (CIRC * math.cos(math.atan(math.sinh(math.pi * (1 - 2 * (ty + 0.5) / n)))))
+    out = []
+    for _, _, typ, lines in fs:
+        if typ != 3:
+            continue
+        for outer, r in _rings(lines):
+            if not outer:
+                if out:
+                    out[-1][1].append(r)
+                continue
+            box = _box(r)
+            h = zlib.crc32(struct.pack("<4q", box[0] + tx * extent, box[1] + ty * extent, box[2] + tx * extent, box[3] + ty * extent))
+            c = s = 0.0
+            for (x0, y0), (x1, y1) in zip(r, r[1:]):
+                L, a = math.hypot(x1 - x0, y1 - y0), 4 * math.atan2(y0 - y1, x1 - x0)      # 90° ごとに同じになるよう 4 倍の角度で
+                c, s = c + L * math.cos(a), s + L * math.sin(a)
+            th = math.atan2(s, c) / 4 % (math.pi / 2)
+            ux, uy = math.cos(th), math.sin(th)
+            us, vs = [x * ux - y * uy for x, y in r], [-x * uy - y * ux for x, y in r]     # y は南向き
+            du, dv = max(us) - min(us), max(vs) - min(vs)
+            area = _signed_area(r) / 2 / m / m
+            corr = 0
+            if 150 <= area <= 2500 and max(du, dv) > 1.7 * min(du, dv) and h >> 16 & 1:
+                k, north = (1, ux) if du > dv else (0, uy)           # 長い辺に直角な向きと、その北向きの成分
+                corr = 1 + k + 2 * (north < 0 if abs(north) > 0.4 else h >> 17 & 1)
+            size = sum(area >= a for a in HOUSE_AREAS)
+            out.append((r, [], box, (h & 255, ((h >> 8 & 255) % 6 * 8 + size) * 5 + corr, 1 + round(th / (math.pi / 2) * 126)), area))
+    out.sort(key=lambda b: -b[4])
+    return extent, [b[:4] for b in out]
+
+
+def _spread(img, reach):
+    """0 でない画素の値を、まわりの 0 の画素へ reach [px] まで広げる（いちばん近いものの値。jump flooding。Rong, Tan, 2006）"""
+    import numpy as np
+
+    if not img.any() or img.all() or reach < 1:
+        return img
+    H, W = img.shape
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.int32)
+    sy, sx = np.where(img > 0, yy, -10000), np.where(img > 0, xx, -10000)
+    best = np.where(img > 0, 0, 1 << 30)
+    step = 1 << max(0, math.ceil(math.log2(reach)))
+    while step:
+        for dy in (-step, 0, step):
+            for dx in (-step, 0, step):
+                if not dy and not dx or abs(dy) >= H or abs(dx) >= W:
+                    continue
+                a = (slice(max(0, -dy), H - max(0, dy)), slice(max(0, -dx), W - max(0, dx)))       # 書く側
+                b = (slice(max(0, dy), H + min(0, dy)), slice(max(0, dx), W + min(0, dx)))         # 読む側
+                ny, nx = sy[b], sx[b]
+                d = (ny - yy[a]) ** 2 + (nx - xx[a]) ** 2
+                w = d < best[a]
+                best[a][w], sy[a][w], sx[a][w] = d[w], ny[w], nx[w]
+        step >>= 1
+    ok = best <= reach * reach
+    return np.where(ok, img[np.where(ok, sy, 0), np.where(ok, sx, 0)], 0)
+
+
+def _box(line):
+    """線の範囲（左, 上, 右, 下）"""
+    xs, ys = [p[0] for p in line], [p[1] for p in line]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _seen(px, box, m):
+    """範囲 box の線が、太さなどのはみ出し m [px] を入れて画像に写るか（写らない線は描かずに飛ばす）"""
+    (x0, y0), (x1, y1) = px(((box[0], box[1]), (box[2], box[3])))
+    return x1 >= -m and y1 >= -m and x0 <= SIZE + m and y0 <= SIZE + m
+
+
 class OSM:
     """OpenFreeMap のタイルを取って cache/osm/ に置き、Flyover のタイルの道路の画像を作る。"""
+
+    KEEP = 24       # 読み解いたタイルを覚えておく数
 
     def __init__(self, cache_dir):
         self.dir = os.path.join(cache_dir, "osm")
@@ -194,6 +384,63 @@ class OSM:
         self._url_at = 0
         self._locks = {}
         self._lock = threading.Lock()
+        self._read, self._read_lock = {}, threading.Lock()       # 読み解いたタイル（新しく使った順。_parsed）
+
+    def _parsed(self, kind, tx, ty):
+        """読み解いたズーム 14 のタイル。画像 1 枚ごとに読み解き直さないよう、KEEP 個まで覚えておく（大きな街では 1 回
+        0.2〜0.5 秒かかり、1 つのタイルから細かい画像を何十枚も作る）。線ごとに範囲（_box）を付ける。
+        kind が roads なら roads の返すもの、lamps と houses なら同じ名前の関数の返すもの、areas なら areas に使う層の features の返すもの。"""
+        key = (kind, tx, ty)
+        with self._read_lock:
+            r = self._read.pop(key, None)
+            if r is None:
+                data = self.tile(tx, ty)
+                if kind == "lamps":
+                    r = lamps(data, 1 << ZOOM, tx, ty)
+                elif kind == "houses":
+                    r = houses(data, 1 << ZOOM, tx, ty)
+                elif kind == "roads":
+                    extent, rs, areas = roads(data)
+                    r = (extent, [(cls, br, [(ln, _box(ln)) for ln in lines]) for cls, br, lines in rs],
+                         [(v, [(outer, ring, _box(ring)) for outer, ring in rings]) for v, rings in areas])
+                else:
+                    extent, fs = features(data, ("water", "waterway", "landuse", "transportation", "poi"))
+                    r = (extent, [(name, tags, typ, [(ln, _box(ln)) for ln in lines]) for name, tags, typ, lines in fs])
+            self._read[key] = r
+            while len(self._read) > self.KEEP:
+                del self._read[next(iter(self._read))]
+        return r
+
+    def fetch(self, kind, z, x, y):
+        """画像（kind は earth.night_image と同じ）を作るのに要るものを、先に cache/ に取っておく（作るのは別のプロセスで
+        するので、取るのを並べられるように）。夜の明るさが取れなければ False（道路の画像は、なしで作る）。"""
+        if kind != "lights":
+            for t in self._cover(z, x, y)[0]:
+                self.tile(*t)
+            if kind != "roads":
+                return True
+        try:
+            if kind == "lights" and z <= BM_ZOOM:
+                self._marble(z, x, y)
+            else:
+                self._marble(BM_ZOOM, x >> (z - BM_ZOOM), y >> (z - BM_ZOOM))
+        except (httpx.HTTPError, OSError):
+            if kind == "lights":
+                raise
+            return False
+        return True
+
+    def _marble(self, z, x, y):
+        """Black Marble のタイルのバイト列（cache/blackmarble/z/x_y.png）。"""
+        path = os.path.join(os.path.dirname(self.dir), "blackmarble", str(z), f"{x}_{y}.png")
+        return self._fetch(path, BLACK_MARBLE.format(z=z, x=x, y=y))
+
+    def warm(self):
+        """タイルの URL を先に調べ、接続も作っておく（最初の地図が早く届くように）。失敗しても何もしない（使うときに調べ直す）。"""
+        try:
+            self._template()
+        except (httpx.HTTPError, OSError, ValueError, KeyError):
+            pass
 
     def _template(self):
         # タイルの URL には版（日付）が入るので、TileJSON から 1 日ごとに取り直す
@@ -230,8 +477,7 @@ class OSM:
 
         k = 1 << (z - BM_ZOOM)
         bx, by = x // k, y // k
-        path = os.path.join(os.path.dirname(self.dir), "blackmarble", str(BM_ZOOM), f"{bx}_{by}.png")
-        im = Image.open(io.BytesIO(self._fetch(path, BLACK_MARBLE.format(z=BM_ZOOM, x=bx, y=by)))).convert("L")
+        im = Image.open(io.BytesIO(self._marble(BM_ZOOM, bx, by))).convert("L")
         n = im.width / k                                  # Flyover のタイル 1 枚が Black Marble の何画素か
         x0, y0 = (x % k) * n, (y % k) * n
         # 1 画素ぶん広く切り出して引き伸ばし、真ん中を使う（タイルの縁でつながるよう、画素の中心で合わせる）
@@ -257,12 +503,15 @@ class OSM:
 
     def areas(self, z, x, y):
         """夜景の範囲の PNG（SIZE px 四方、北が上）。赤: 水面（water 層の面と、waterway 層の川・運河）、
-        緑: 商業地（landuse の commercial・retail。店先とネオン）、青: 線路（線 90、操車場など 140、駅のまわり 255）、
+        緑: 商業地（landuse の commercial・retail）と店（SHOPS）の集まり具合（店先とネオン）、青: 線路（線 90、操車場など 140、駅のまわり 255）、
         アルファ: 255 から競技場（stadium 255、運動場 pitch 170。夜間照明）を引いたもの（アルファが 0 の画素は、ブラウザーが
         画像を開くときに色を消すことがあるので、ふだんは 255 にしておく）。トンネルは入れない。ズーム 13〜20。"""
-        from PIL import Image, ImageDraw
+        from PIL import Image, ImageChops, ImageDraw
+
+        import numpy as np
 
         cover, mpp = self._cover(z, x, y)
+        shops = []                                         # 店の位置 [px] と重み
         bands = [Image.new("L", (SIZE, SIZE), 0) for _ in range(4)]
         dw, dc, dr, ds = (ImageDraw.Draw(b) for b in bands)
 
@@ -275,9 +524,12 @@ class OSM:
 
         kinds = {"commercial": (dc, 200), "retail": (dc, 255), "railway": (dr, 140), "stadium": (ds, 255), "pitch": (ds, 170)}
         for tx, ty in cover:
-            extent, fs = features(self.tile(tx, ty), ("water", "waterway", "landuse", "transportation", "poi"))
+            extent, fs = self._parsed("areas", tx, ty)
             px = self._to_px(z, x, y, tx, ty, extent)
-            for name, tags, typ, lines in fs:
+            for name, tags, typ, boxed in fs:
+                lines = [ln for ln, box in boxed if _seen(px, box, 90 / mpp + 4)]     # 90 m: いちばん大きい丸（下の disc）より広く
+                if not lines:
+                    continue
                 cls, tunnel = tags.get("class"), tags.get("brunnel") == "tunnel"
                 if name == "water" and typ == 3 and cls != "swimming_pool":
                     for outer, r in _rings(lines):
@@ -301,6 +553,17 @@ class OSM:
                             disc(dr, px(ln)[0], 70, 255)
                         elif cls == "stadium":
                             disc(ds, px(ln)[0], 80, 255)
+                        elif cls in SHOPS and not str(tags.get("level", "0")).startswith("-"):      # 地下の店は入れない
+                            shops.append((*px(ln)[0], SHOPS[cls]))
+        if shops:
+            # 店ごとのなだらかな山を足し合わせ、1 で頭打ちにする（1 軒だけでも、その店先は明るい）。山は縦と横の積なので、行列の積で足せる
+            p = np.array(shops, np.float32)
+            sg = max(SHOP_SIGMA / mpp, 0.8)
+            c = np.arange(SIZE, dtype=np.float32) + 0.5
+            wx, wy = (np.exp(-((c[None] - p[:, i, None]) / sg) ** 2 / 2) for i in (0, 1))
+            dens = (wy * (p[:, 2, None] * (SHOP_SIGMA / mpp / sg) ** 2)).T @ wx
+            glow = Image.fromarray(np.round(255 * (1 - np.exp(-1.2 * dens))).astype(np.uint8))
+            bands[1] = ImageChops.lighter(bands[1], glow)
         bands[3] = bands[3].point(lambda v: 255 - v)
         img = Image.merge("RGBA", bands)
         out = io.BytesIO()
@@ -313,8 +576,7 @@ class OSM:
         from PIL import Image
 
         if z <= BM_ZOOM:
-            path = os.path.join(os.path.dirname(self.dir), "blackmarble", str(z), f"{x}_{y}.png")
-            im = Image.open(io.BytesIO(self._fetch(path, BLACK_MARBLE.format(z=z, x=x, y=y)))).convert("L")
+            im = Image.open(io.BytesIO(self._marble(z, x, y))).convert("L")
         else:
             im = self.night_light(z, x, y)
         out = io.BytesIO()
@@ -337,11 +599,12 @@ class OSM:
         cover, mpp = self._cover(z, x, y)
         items = []
         for tx, ty in cover:
-            extent, rs, _ = roads(self.tile(tx, ty))
+            extent, rs, _ = self._parsed("roads", tx, ty)
             px = self._to_px(z, x, y, tx, ty, extent)
             for cls, br, lines in rs:
-                for ln in lines:
-                    items.append((ROADS[cls][1], cls, px(ln)))
+                for ln, box in lines:
+                    if _seen(px, box, ROADS[cls][0] / mpp / 2 + 4):
+                        items.append((ROADS[cls][1], cls, px(ln)))
         items.sort(key=lambda it: it[0])                   # 細い道から描いて、太い道で上書きする
         n = 1 << z
         lat = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 0.5) / n))))
@@ -389,10 +652,73 @@ class OSM:
         Image.fromarray(img, "RGBA").save(out, "PNG", optimize=False, compress_level=1)
         return out.getvalue()
 
-    def image(self, z, x, y):
+    def lamps(self, z, x, y):
+        """左半分がいちばん近い街灯までのずれ、右半分が建物の PNG（それぞれ SIZE px 四方、北が上。タイルより LAMP_MARGIN [m] ずつ
+        外まで。夜景の街灯と窓用。テクスチャと通信を増やさないよう 1 枚に並べる）。街灯は、
+        赤と緑: 画素の真ん中から街灯までの東と南へのずれ（-LAMP_REACH〜LAMP_REACH [m] を 0〜255 に）、青: 街灯の種類
+        （lamps の 1〜6 の 40 倍。LAMP_REACH の中になければ 0）。補間すると、街灯と街灯の境で 2 つのずれが混ざって街灯のない所が
+        0 になるので、ビューアは補間せずに引く。建物は、赤・緑・青に houses の（番号、種類、向き）。輪郭の HOUSE_REACH [m] 外まで
+        広げ、建物がなければ 0。輪郭の内側は、向きに 128 を足す。ズーム 14 までは
+        入れない。ズーム 13〜20。"""
+        import numpy as np
+        from PIL import Image, ImageDraw
+
+        cover, mpp0 = self._cover(z, x, y)
+        wide = SIZE * mpp0 + 2 * LAMP_MARGIN               # 画像の幅 [m]
+        mpp = wide / SIZE
+        off = np.zeros((SIZE, SIZE, 2), np.float32)
+        far = max(LAMP_REACH, 1.2 * mpp)                   # 粗い画像でも、道に沿って種類が途切れないように
+        best = np.full((SIZE, SIZE), far, np.float32)
+        kind = np.zeros((SIZE, SIZE), np.uint8)
+        R = far / mpp
+        for tx, ty in cover:
+            extent, pts = self._parsed("lamps", tx, ty)
+            if not len(pts):
+                continue
+            px = self._to_px(z, x, y, tx, ty, extent)
+            (ax, ay), (bx, by) = px([(0, 0), (1, 1)])
+            q = (np.array([ax, ay]) + pts[:, :2] * [bx - ax, by - ay]) * (mpp0 / mpp) + LAMP_MARGIN / mpp
+            for (qx, qy), kd in zip(q, pts[:, 2]):
+                if not (-R < qx < SIZE + R and -R < qy < SIZE + R):
+                    continue
+                i0, i1 = max(0, int(qx - R)), min(SIZE, int(qx + R) + 2)
+                j0, j1 = max(0, int(qy - R)), min(SIZE, int(qy + R) + 2)
+                if i0 >= i1 or j0 >= j1:
+                    continue
+                dx = (qx - np.arange(i0, i1) - 0.5)[None] * mpp
+                dy = (qy - np.arange(j0, j1) - 0.5)[:, None] * mpp
+                dist = np.hypot(dx, dy)
+                m = dist < best[j0:j1, i0:i1]
+                best[j0:j1, i0:i1][m] = dist[m]
+                off[j0:j1, i0:i1, 0][m] = np.broadcast_to(dx, m.shape)[m]
+                off[j0:j1, i0:i1, 1][m] = np.broadcast_to(dy, m.shape)[m]
+                kind[j0:j1, i0:i1][m] = int(kd) * 40
+        rg = np.clip(np.round((off / LAMP_REACH * 0.5 + 0.5) * 255), 0, 255).astype(np.uint8)
+        num = Image.new("I", (SIZE, SIZE), 0)
+        d, codes = ImageDraw.Draw(num), [(0, 0, 0)]
+        reach = HOUSE_REACH / mpp
+        for tx, ty in cover if z > ZOOM else ():             # 粗いタイル（1 画素 8 m ほど）では見分けられず、1 枚に 1 秒かかる
+            extent, hs = self._parsed("houses", tx, ty)
+            px = self._to_px(z, x, y, tx, ty, extent)
+            at = lambda ln: [(a * (mpp0 / mpp) + LAMP_MARGIN / mpp, b * (mpp0 / mpp) + LAMP_MARGIN / mpp) for a, b in px(ln)]
+            for ring, holes, box, code in hs:
+                if _seen(at, box, reach):
+                    d.polygon(at(ring), fill=len(codes))
+                    codes.append(code)
+                    for hole in holes:
+                        d.polygon(at(hole), fill=0)
+        num = np.asarray(num)
+        house = np.array(codes, np.uint8)[_spread(num, reach)]
+        house[..., 2] += 128 * (num > 0).astype(np.uint8)
+        img = np.dstack([np.hstack([np.dstack([rg, kind]), house]), np.full((SIZE, 2 * SIZE), 255, np.uint8)])
+        out = io.BytesIO()
+        Image.fromarray(img).save(out, "PNG", optimize=False, compress_level=1)
+        return out.getvalue()
+
+    def image(self, z, x, y, marble=True):
         """Flyover のタイル（z/x/y）の範囲を上から見た道路の PNG（SIZE px 四方、北が上）。赤: 道路（種類で明るさ）、
-        緑: 高架（橋）、青: 投光器で照らされる範囲（AREAS）、アルファ: 夜の明るさ（Black Marble。取れなければ 160）。
-        ズーム 13〜20。"""
+        緑: 高架（橋）、青: 投光器で照らされる範囲（AREAS）、アルファ: 夜の明るさ（Black Marble。取れなければ 160。
+        marble が False なら取らない）。ズーム 13〜20。"""
         from PIL import Image, ImageDraw
 
         cover, mpp = self._cover(z, x, y)
@@ -402,14 +728,16 @@ class OSM:
         dr, db, df = ImageDraw.Draw(road), ImageDraw.Draw(bridge), ImageDraw.Draw(flood)
         items = []
         for tx, ty in cover:
-            extent, rs, areas = roads(self.tile(tx, ty))
+            extent, rs, areas = self._parsed("roads", tx, ty)
             px = self._to_px(z, x, y, tx, ty, extent)
             for v, rings in areas:
-                for outer, ring in rings:
-                    df.polygon(px(ring), fill=v if outer else 0)
+                for outer, ring, box in rings:
+                    if _seen(px, box, 4):
+                        df.polygon(px(ring), fill=v if outer else 0)
             for cls, br, lines in rs:
-                for ln in lines:
-                    items.append((ROADS[cls][1], cls, br, px(ln)))
+                for ln, box in lines:
+                    if _seen(px, box, ROADS[cls][0] / mpp + 4):
+                        items.append((ROADS[cls][1], cls, br, px(ln)))
         items.sort(key=lambda it: it[0])                   # 細い道から描いて、太い道で上書きする
         for v, cls, br, pts in items:
             w = max(1, round(ROADS[cls][0] / mpp))
@@ -418,7 +746,7 @@ class OSM:
                 if br:
                     db.line(pts, fill=255, width=w, joint="curve")
         try:
-            light = self.night_light(z, x, y)
+            light = self.night_light(z, x, y) if marble else Image.new("L", (SIZE, SIZE), 160)
         except (httpx.HTTPError, OSError):
             light = Image.new("L", (SIZE, SIZE), 160)
         # アルファが 0 の画素は、ブラウザーが画像を開くときに色を消すことがあるので 1 以上にする

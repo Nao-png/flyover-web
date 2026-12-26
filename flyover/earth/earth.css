@@ -86,7 +86,37 @@ button { font: inherit; color: inherit; cursor: pointer; }
 #help .note { margin: 14px 0 0; color: var(--muted); }
 #help .close { position: absolute; right: 10px; top: 8px; border: 0; background: none; font-size: 22px; color: var(--muted); }
 
+/* 設定（gpu-prefs.js）。画面の変わり方を見ながら選べるよう、全体を覆わずに右に出す */
+#settings { position: fixed; right: 72px; top: 16px; width: min(400px, calc(100vw - 88px)); max-height: calc(100vh - 60px); box-sizing: border-box;
+            display: flex; flex-direction: column; background: var(--panel-solid); border-radius: 12px; box-shadow: var(--shadow); z-index: 4; }
+#settings[hidden] { display: none; }
+#settings header { display: flex; align-items: center; justify-content: space-between; padding: 10px 10px 6px 18px; }
+#settings h2 { margin: 0; font-size: 16px; font-weight: 600; }
+#settings .close { width: 32px; height: 32px; border: 0; border-radius: 50%; background: none; font-size: 22px; line-height: 1; color: var(--muted); }
+#settings .body { overflow-y: auto; padding: 0 18px 8px; }
+#settings section + section { margin-top: 8px; border-top: 1px solid var(--line); }
+#settings h3 { margin: 10px 0 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+#settings .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 38px; }
+#settings .name small { display: block; font-size: 11px; line-height: 1.3; color: var(--muted); }
+#settings .seg { display: flex; flex: none; padding: 2px; border-radius: 8px; background: rgba(255, 255, 255, .08); }
+#settings .seg button { border: 0; border-radius: 6px; padding: 4px 10px; background: none; white-space: nowrap; }
+#settings .seg button:hover { background: rgba(255, 255, 255, .08); }
+#settings .seg button[aria-pressed="true"] { background: var(--accent); color: #202124; font-weight: 600; }
+#settings .seg button:disabled { opacity: .4; cursor: default; }
+#settings select { font: inherit; color: inherit; padding: 5px 8px; border: 0; border-radius: 8px; background: #3c4043; }
+#settings .range { display: flex; align-items: center; gap: 8px; }
+#settings .range input { width: 130px; accent-color: var(--accent); }
+#settings .range output { min-width: 34px; text-align: right; font-variant-numeric: tabular-nums; }
+#settings footer { display: flex; align-items: center; gap: 10px; padding: 10px 18px; border-top: 1px solid var(--line); }
+#settings footer button { border: 0; border-radius: 8px; padding: 6px 12px; background: rgba(255, 255, 255, .08); white-space: nowrap; }
+#settings footer .pending { margin-left: auto; font-size: 12px; color: var(--muted); }
+#settings footer .apply { background: var(--accent); color: #202124; font-weight: 600; }
+#settings footer .apply:disabled { background: rgba(255, 255, 255, .08); color: var(--muted); cursor: default; }
+#settings :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 @media (max-width: 640px) {
+  #settings { right: 8px; left: 8px; width: auto; }
+  #settings .row { flex-wrap: wrap; gap: 2px 12px; padding: 4px 0; }
   #help .cols { grid-template-columns: 1fr; }
   #status { gap: 10px; padding: 0 10px; }
   #cursor, #credits { display: none; }

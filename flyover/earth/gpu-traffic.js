@@ -18,7 +18,9 @@
 //    近くでは、少しずつ速度を落として止まる。路面電車は、線路の上を同じ向きに走る前の車にもついて走る。地図の複線は
 //    間隔が狭いので、描くときに少し離す。どの電車を走らせるかは TRAFFIC_CONFIG.train
 // 4. 高さ: 写真の 3D の地面の高さ（gpu-flyover.js の groundAt。ズーム FINE_Z 以上のタイルで分かる所だけ描く）。
-//    橋の上は、橋の両端の地面の高さをつなぐ（下の川面に沈まないよう）。トンネルの中は描かない
+//    橋の上は、橋の両端の地面の高さをつなぐ（下の川面に沈まないよう）。トンネルの中は描かない。
+//    電車は、サーバーが写真の 3D から線路ごとに測った高さ（/api/rails、flyover/rails.py）を使う。地面の高さは区切りの
+//    中の低い所なので、盛り土や高架の上では沈み、読み込んだタイルの細かさでも変わる。測ったものが届くまでと、ない所だけ使う
 // 5. 描く: 形は gpu-vehicles.js（箱などを組み合わせたもの）。電車は、写真の 3D に写っている止まった電車を切り出したもの
 //    （TRAFFIC_CONFIG.carved。/api/carve.bin、flyover/carve.py）があれば、それに写真を貼って描き、夜の灯火と、写真の欠けた
 //    運転台だけを組み立てた形で重ねる（その赤い面とガラスには、側面の写真から切り取った絵を貼る）。駐車場の車を切り出した
@@ -27,14 +29,15 @@
 //    遠くて 1 画素より小さい灯火は弱める（画素の格子をまたぐたびに見えたり消えたりして、ちらつくので）
 // makeTraffic の o: params（URL の値）、cam（カメラ）、hostBase（サーバー）、FL（gpu-flyover.js。groundAt を使う）、heightAt（地形の高さ）、
 // ATMO_WGSL・frameLayout（色の仕上げのシェーダーと、その画面ごとの値の形）、SCENE_FMT・DEPTH・SAMPLES（描く先の形）、
-// NIGHT・NIGHTLIKE・DUSK_K・HDR（見た目の設定）、fovy（縦の画角）。返す active は「近くに走っているものがある」（描き直し続ける）で、そのつど読む。
-// V キー（gpu-ui.js）で出す・消す（toggle）。?ncars= で車の数の上限（既定 1200）
+// NIGHT・NIGHTLIKE・DUSK_K・HDR（見た目の設定）、fovy（縦の画角）、pipesAfter（パイプラインを作り始める時。写真を載せるものや建物を描くものを
+// 待たせないよう、MSAA の数ごとの Promise）。返す active は「近くに走っているものがある」（描き直し続ける）で、そのつど読む。
+// V キー（gpu-ui.js）で出す・消す（toggle）。?cars=0 で、消した状態で始める。?ncars= で車の数の上限（既定 1200）
 'use strict';
 function makeTraffic(device, o) {
 const { RAD, sub, add, mul, cross, norm, len, ecef, geodetic, hitEllipsoid } = GM;
-const { params, cam, hostBase, FL, heightAt, ATMO_WGSL, frameLayout, SCENE_FMT, DEPTH, SAMPLES, NIGHT, NIGHTLIKE, DUSK_K, HDR, fovy } = o;
+const { params, cam, hostBase, FL, heightAt, ATMO_WGSL, frameLayout, SCENE_FMT, DEPTH, SAMPLES, NIGHT, NIGHTLIKE, DUSK_K, HDR, fovy, pipesAfter } = o;
 const CFG = typeof TRAFFIC_CONFIG !== 'undefined' ? TRAFFIC_CONFIG : null;
-if (!CFG || typeof makeVehicleMeshes !== 'function') return { on: false, active: false, pending: false, update() {}, draw() {}, toggle() {}, stats: () => null };
+if (!CFG || typeof makeVehicleMeshes !== 'function') return { on: false, active: false, pending: false, prefetch() {}, update() {}, draw() {}, toggle() {}, stats: () => null };
 
 const Z = 14;                 // 道路と線路のタイルのズーム
 const MAX_ALT = 4000;         // カメラが地面からこれより高いときは読まない・描かない [m]
@@ -51,6 +54,9 @@ const { MAT, meshes } = makeVehicleMeshes();
 // 運転台を組み立てたもの（灯火も含む）。under [m] があれば、組み立てた形のその高さより下（台車と床下）。それと、車体の内側の板
 const CARVED = CFG.carved || {};
 const LAMP_ONLY = 16;
+// 細かい形（gpu-models.js。車体の面と、窓や塗り分けの絵）。ここの meshes には、夜の灯火だけを入れる
+const MODELS = typeof makeVehicleModels === 'function' ? makeVehicleModels(MAT, LAMP_ONLY) : null;
+if (MODELS) Object.assign(meshes, MODELS.meshes);
 const PHOTO_PAINT = 32;   // 写真と同じく、光の向きで暗くしない印（写真に足す運転台。色は写真の側面から取ったもの）
 // 三角形 v（頂点 3 つ x 7 個の値）の s * x >= x1 の側を out に足す（面で切る。法線と材質はそのまま。ax = 2 なら高さ z で）
 function clipX(v, s, x1, out, ax = 0) {
@@ -126,8 +132,8 @@ names.forEach((n, i) => all.set(meshes[n].verts, first[i] * 7));
 const vbuf = device.createBuffer({ size: all.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
 device.queue.writeBuffer(vbuf, 0, all);
 
-// インスタンス: pos（カメラを原点に）, rear（後ろの端の灯火: 1 前照灯、-1 尾灯、0 なし）, fwd, kind（0 車、1 電車）, up, _,
-// color（車体の色）, _, accent（帯などの色）, front（前の端の灯火）
+// インスタンス: pos（カメラを原点に）, rear（後ろの端の灯火: 1 前照灯、-1 尾灯、0 なし）, fwd, kind（0 車、1 電車）, up, 長さ,
+// color（車体の色）, 幅, accent（帯などの色）, front（前の端の灯火）
 const INST_F = 20;
 const instData = new Float32Array(MAX_INST * INST_F);
 const instBuf = device.createBuffer({ size: instData.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -217,7 +223,7 @@ const pipes = new Map();
 const pipeFor = samples => {
   if (!pipes.has(samples)) {
     pipes.set(samples, null);
-    device.createRenderPipelineAsync({
+    pipesAfter(samples).then(() => device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout, frameLayout] }),
       vertex: { module, entryPoint: 'vs', buffers: [{ arrayStride: 28, attributes: [
         { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' },
@@ -226,11 +232,123 @@ const pipeFor = samples => {
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' },
       multisample: { count: samples },
-    }).then(p => pipes.set(samples, p)).catch(e => console.warn('車のパイプラインを作れない:', e));
+    })).then(p => pipes.set(samples, p)).catch(e => console.warn('車のパイプラインを作れない:', e));
   }
   return pipes.get(samples);
 };
 pipeFor(SAMPLES); pipeFor(1);
+
+// ---------------------------------------------------------------- 細かい形（gpu-models.js）と、車の下の影
+// 形の番号 -> [最初の頂点, 数]。頂点は位置 3・法線 3・絵の位置 2。絵は 2 枚の層（色と、性質: 赤 ガラス、緑 夜に灯る窓、青 車の色）
+const models = new Map();
+let modelBuf = null, modelGroup = null;
+const modelPipes = new Map(), shadePipes = new Map();
+const modelLayout = device.createBindGroupLayout({ entries: [
+  { binding: 0, visibility: GPUShaderStage.FRAGMENT, texture: { viewDimension: '2d-array' } },
+  { binding: 1, visibility: GPUShaderStage.FRAGMENT, sampler: {} }] });
+const MODEL_WGSL = WGSL.slice(0, WGSL.indexOf('struct V {')) + /* wgsl */`
+@group(2) @binding(0) var art: texture_2d_array<f32>;
+@group(2) @binding(1) var asamp: sampler;
+struct V { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) n: vec3f, @location(2) rel: vec3f,
+  @location(3) at: vec3f, @location(4) as_: vec3f, @location(5) @interpolate(flat) id: u32 };
+@vertex fn vs(@location(0) p: vec3f, @location(1) n0: vec3f, @location(2) uv: vec2f, @builtin(instance_index) ii: u32) -> V {
+  let I = inst[ii];
+  let left = cross(I.up, I.fwd);
+  let rel = I.pos + I.fwd * p.x + left * p.y + I.up * p.z;
+  var o: V;
+  let clip = tu.vp * vec4f(rel, 1.0);
+  o.pos = fr.pickM * clip;
+  o.uv = uv; o.n = I.fwd * n0.x + left * n0.y + I.up * n0.z; o.rel = rel; o.id = ii;
+  let a = aerialLut(clip, rel);
+  o.at = a.t; o.as_ = a.s;
+  return o;
+}
+@fragment fn fs(i: V) -> @location(0) vec4f {
+  let I = inst[i.id];
+  let kind = textureSample(art, asamp, i.uv, 1).rgb;
+  let base = textureSample(art, asamp, i.uv, 0).rgb * mix(vec3f(1.0), I.color, kind.b);
+  let n = normalize(i.n);
+  let v = -normalize(i.rel);
+  let up = normalize(i.rel + fr.camPos.xyz);
+  let sun = normalize(fr.sun.xyz);
+  let ndl = max(dot(n, sun), 0.0);
+  // 空からの光は上を向くほど強い。地面に近い所は暗い
+  let sky = 0.36 + 0.2 * dot(n, up);
+  var lin = pow(base, vec3f(2.2)) * (sky + 0.72 * ndl);
+  // 映り込み: 上は空、下は道の色。ガラスは強く、塗装は斜めに見たときだけ
+  let r = reflect(-v, n);
+  let e = dot(r, up);
+  let env = mix(vec3f(0.07, 0.068, 0.065), mix(vec3f(0.5, 0.57, 0.65), vec3f(0.17, 0.29, 0.5), clamp(e * 1.4, 0.0, 1.0)), smoothstep(-0.06, 0.12, e));
+  let fres = pow(1.0 - max(dot(n, v), 0.0), 5.0);
+  lin += env * mix(0.03 + 0.28 * fres, 0.13 + 0.8 * fres, kind.r);
+  lin += vec3f(1.0, 0.95, 0.86) * pow(max(dot(r, sun), 0.0), 220.0) * mix(0.35, 0.9, kind.r);
+  let nk = ${NK.toFixed(3)};
+  lin = lin * mix(1.0, 0.035, nk) + (pow(base, vec3f(2.2)) * 0.8 + vec3f(1.5, 1.2, 0.75) * 0.2 * kind.r) * kind.g * nk;
+  ${NIGHTLIKE ? 'return vec4f(atmoApplyLin(lin, i.at, i.as_ + nightHaze() * (1.0 - i.at)), 1.0);'
+    : HDR ? 'return vec4f(atmoApplyHdr(untone(lin), i.at, i.as_), 1.0);'
+      : 'return vec4f(atmoApplyLin(lin, i.at, i.as_), 1.0);'}
+}`;
+// 影: 車体より少し広い四角を、ふちをぼかして暗くする。地面のでこぼこに隠れないよう、深さを 1% だけ手前にする
+const SHADE_WGSL = WGSL.slice(0, WGSL.indexOf('struct V {')) + /* wgsl */`
+struct V { @builtin(position) pos: vec4f, @location(0) q: vec2f, @location(1) @interpolate(flat) h: vec2f };
+@vertex fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> V {
+  let I = inst[ii];
+  let c = array<vec2f, 6>(vec2f(-1, -1), vec2f(1, -1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(-1, 1))[vi];
+  let h = vec2f(I.pad0, I.pad1) * 0.5;
+  let p = c * (h + 0.55);
+  let rel = I.pos + I.fwd * p.x + cross(I.up, I.fwd) * p.y + I.up * 0.02;
+  var o: V;
+  o.pos = fr.pickM * (tu.vp * vec4f(rel, 1.0));
+  o.pos.z *= 1.01;
+  o.q = p; o.h = h;
+  return o;
+}
+@fragment fn fs(i: V) -> @location(0) vec4f {
+  let d = abs(i.q) - i.h + 0.35;
+  let s = length(max(d, vec2f(0.0))) + min(max(d.x, d.y), 0.0);
+  return vec4f(0.0, 0.0, 0.0, ${(0.62 - 0.3 * NK).toFixed(2)} * (1.0 - smoothstep(-0.15, 0.8, s)));
+}`;
+const lazyPipe = (map, samples, desc, what) => {
+  if (!map.has(samples)) {
+    map.set(samples, null);
+    pipesAfter(samples).then(() => device.createRenderPipelineAsync({ primitive: { topology: 'triangle-list', cullMode: 'none' }, multisample: { count: samples }, ...desc }))
+      .then(p => map.set(samples, p)).catch(e => console.warn(what + 'のパイプラインを作れない:', e));
+  }
+  return map.get(samples);
+};
+const modelModule = MODELS && device.createShaderModule({ code: MODEL_WGSL }), shadeModule = device.createShaderModule({ code: SHADE_WGSL });
+const modelPipeFor = samples => lazyPipe(modelPipes, samples, {
+  layout: device.createPipelineLayout({ bindGroupLayouts: [layout, frameLayout, modelLayout] }),
+  vertex: { module: modelModule, entryPoint: 'vs', buffers: [{ arrayStride: 32, attributes: [
+    { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x3' }, { shaderLocation: 2, offset: 24, format: 'float32x2' }] }] },
+  fragment: { module: modelModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT }] },
+  depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' } }, '細かい車');
+const shadePipeFor = samples => lazyPipe(shadePipes, samples, {
+  layout: device.createPipelineLayout({ bindGroupLayouts: [layout, frameLayout] }),
+  vertex: { module: shadeModule, entryPoint: 'vs' },
+  fragment: { module: shadeModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT, writeMask: GPUColorWrite.RED | GPUColorWrite.GREEN | GPUColorWrite.BLUE,
+    blend: { color: { srcFactor: 'zero', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
+  depthStencil: { format: DEPTH, depthWriteEnabled: false, depthCompare: 'greater' } }, '車の影');
+for (const s of [SAMPLES, 1]) shadePipeFor(s);
+if (MODELS) {
+  let n = 0;
+  for (const [k, m] of Object.entries(MODELS.meshes)) { models.set(meshIx.get(k), [n, m.body.length / 8]); n += m.body.length / 8; }
+  modelBuf = device.createBuffer({ size: n * 32, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST });
+  for (const [k, m] of Object.entries(MODELS.meshes)) { device.queue.writeBuffer(modelBuf, models.get(meshIx.get(k))[0] * 32, m.body); m.body = null; }
+  const LV = 5, tex = device.createTexture({ size: [...MODELS.size, 2], format: 'rgba8unorm', mipLevelCount: LV,
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });
+  [MODELS.color, MODELS.mask].forEach((cv, layer) => {
+    let src = cv;
+    for (let l = 0; l < LV; l++) {
+      const [w, h] = MODELS.size.map(v => v >> l);
+      if (l) { const c = new OffscreenCanvas(w, h), x = c.getContext('2d'); x.imageSmoothingQuality = 'medium'; x.drawImage(src, 0, 0, w, h); src = c; }
+      device.queue.copyExternalImageToTexture({ source: src }, { texture: tex, mipLevel: l, origin: [0, 0, layer] }, [w, h]);
+    }
+  });
+  modelGroup = device.createBindGroup({ layout: modelLayout, entries: [{ binding: 0, resource: tex.createView({ dimension: '2d-array' }) },
+    { binding: 1, resource: device.createSampler({ magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', maxAnisotropy: 8 }) }] });
+  for (const s of [SAMPLES, 1]) modelPipeFor(s);
+}
 
 // ---------------------------------------------------------------- 写真から切り出した形
 // サーバー（/api/carve.bin。flyover/carve.py）が、写真の 3D に写っている止まった電車を切り出す。頂点は位置と UV、画像は JPEG。
@@ -287,7 +405,7 @@ const photoPipes = new Map();
 const photoPipeFor = samples => {
   if (!photoPipes.has(samples)) {
     photoPipes.set(samples, null);
-    device.createRenderPipelineAsync({
+    pipesAfter(samples).then(() => device.createRenderPipelineAsync({
       layout: device.createPipelineLayout({ bindGroupLayouts: [layout, frameLayout, photoLayout] }),
       vertex: { module: photoModule, entryPoint: 'vs', buffers: [{ arrayStride: 20, attributes: [
         { shaderLocation: 0, offset: 0, format: 'float32x3' }, { shaderLocation: 1, offset: 12, format: 'float32x2' }] }] },
@@ -295,7 +413,7 @@ const photoPipeFor = samples => {
       primitive: { topology: 'triangle-list', cullMode: 'none' },
       depthStencil: { format: DEPTH, depthWriteEnabled: true, depthCompare: 'greater' },
       multisample: { count: samples },
-    }).then(p => photoPipes.set(samples, p)).catch(e => console.warn('写真の電車のパイプラインを作れない:', e));
+    })).then(p => photoPipes.set(samples, p)).catch(e => console.warn('写真の電車のパイプラインを作れない:', e));
   }
   return photoPipes.get(samples);
 };
@@ -524,21 +642,60 @@ function viewPoint() {
   const q = hit && len(sub(hit, cam.pos)) < 3000 ? geodetic(hit) : g;
   return [q[0] / RAD, q[1] / RAD];
 }
-function wantBlock() {
+// 真ん中に見える所のまわりの 2 x 2 枚を [左上の x, y, 鍵] で。今の区画のままでよければ null
+function blockAt() {
   const vpnt = viewPoint();
-  if (!vpnt) return;
+  if (!vpnt) return null;
   const [fx, fy] = tileFrac(vpnt[0], vpnt[1]);
-  if (block && fx > block.x0 + 0.2 && fx < block.x0 + 1.8 && fy > block.y0 + 0.2 && fy < block.y0 + 1.8) return;
+  if (block && fx > block.x0 + 0.2 && fx < block.x0 + 1.8 && fy > block.y0 + 0.2 && fy < block.y0 + 1.8) return null;
   const x0 = Math.floor(fx - 0.5), y0 = Math.floor(fy - 0.5), key = x0 + '/' + y0;
-  if (key === loadingKey || (block && block.key === key)) return;
+  return key === loadingKey || (block && block.key === key) ? null : [x0, y0, key];
+}
+// 道と線路（ways）と線路の高さ（rails）を、同時に頼む。頼んだものは asked に覚えておく（最後に頼んだ区画だけ）。高さは、もう
+// 測ってあるものだけをもらう（?ready=1。測るのは重く、街のタイルを読むのと取り合いになるので、道ができてから頼む）
+let asked = { key: '', tiles: [] };
+const getRails = (i, x, y, q = '') => fetch(`${hostBase(i)}/api/rails/${x}/${y}.json${q}`).then(r => {
+  if (!r.ok) throw new Error(r.status);
+  if (r.status === 202) return undefined;          // まだ測っていない（?ready=1 のとき）
+  return r.status === 200 ? r.json() : null;       // 204: 新しい Flyover を使っていない
+});
+function ask(x0, y0, key) {
+  if (asked.key !== key) asked = { key, tiles: [[x0, y0], [x0 + 1, y0], [x0, y0 + 1], [x0 + 1, y0 + 1]].map(([x, y], i) => {
+    return { x, y, rails: getRails(i, x, y, '?ready=1').catch(() => undefined), ways: fetch(`${hostBase(i)}/api/ways/${x}/${y}.json`).then(r => r.ok ? r.json() : null).catch(() => null) };
+  }) };
+  return asked.tiles;
+}
+// ページを開いてすぐ、描くパイプラインができるのを待つ間に、読み始めておく（gpu-render.js の prefetch）。地形の高さが分かって
+// 区画が決まれば、道のつながりも作っておく
+function prefetch() {
+  const g = geodetic(cam.pos);
+  if (heightAt(g[0] / RAD, g[1] / RAD) !== undefined) { wantBlock(); return; }
+  const b = blockAt();
+  if (b) ask(...b);
+}
+function wantBlock() {
+  const b = blockAt();
+  if (!b) return;
+  const [x0, y0, key] = b, tiles = ask(x0, y0, key);
   loadingKey = key;
-  const tiles = [[x0, y0], [x0 + 1, y0], [x0, y0 + 1], [x0 + 1, y0 + 1]];
-  Promise.all(tiles.map(([x, y], i) => fetch(`${hostBase(i)}/api/ways/${x}/${y}.json`).then(r => r.ok ? r.json() : null).catch(() => null)))
+  Promise.all(tiles.map(t => t.ways))
     .then(list => {
+      if (asked.key === key) asked = { key: '', tiles: [] };
       if (loadingKey !== key) return;
       loadingKey = '';
-      block = makeWorld(x0, y0, key, list.filter(Boolean));
+      const w = block = makeWorld(x0, y0, key, list.filter(Boolean));
       justLoaded = true;           // 読み終えたら、もう一度描いて走らせ始める
+      // 線路の高さ（初めての場所では、写真の 3D から測るのに 1 枚 1 秒ほどかかる。届くまでは地面の高さで走らせる）
+      list.forEach((d, i) => {
+        if (!d || !d.rails.some(r => !r[1] && !r[3])) return;
+        const use = (p, left) => p.then(hs => {
+          if (hs === undefined && block === w) { use(getRails(i, tiles[i].x, tiles[i].y), left); return; }
+          if (!hs || block !== w || hs.rails.length !== d.rails.length) return;
+          railHeights(w, d.rails, hs.rails, hs.sides);
+          justLoaded = true;
+        }).catch(() => { if (left && block === w) setTimeout(() => use(getRails(i, tiles[i].x, tiles[i].y), left - 1), 4000); });      // Apple の時間切れなどは、あとで取り直す
+        use(tiles[i].rails, 3);
+      });
     });
 }
 
@@ -549,10 +706,12 @@ function makeFrame(lat0, lon0) {
   const ky = RAD * GM.A * (1 - e2) / (w * w * w), kx = RAD * GM.A * Math.cos(p) / w;
   return { lat0, lon0, kx, ky, toXY: (lat, lon) => [(lon - lon0) * kx, (lat - lat0) * ky], toLL: (x, y) => [lat0 + y / ky, lon0 + x / kx] };
 }
+// 整数の組 (a, b) を 1 つの数にした、Map の鍵（文字列にするより速い）
+const pair = (a, b) => (a + 33554432) * 67108864 + b;
 // lines: [{ pts: [[x, y], ...], s, e（始め・終わりをタイルの端で切ったか）, info }] -> { nodes, edges }
 function buildGraph(lines, maxCut) {
   const nodes = [], edges = [];
-  const vkey = p => Math.round(p[0] * 10) + ',' + Math.round(p[1] * 10);
+  const vkey = p => pair(Math.round(p[0] * 10), Math.round(p[1] * 10));
   const count = new Map();
   for (const l of lines) for (const p of l.pts) { const k = vkey(p); count.set(k, (count.get(k) || 0) + 1); }
   const byKey = new Map(), snap = new Map();
@@ -561,11 +720,11 @@ function buildGraph(lines, maxCut) {
     if (clip) {        // タイルの端で切った端: となりのタイルの端と 3 m 以内なら同じ点
       const cx = Math.floor(p[0] / 4), cy = Math.floor(p[1] / 4);
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-        for (const id of snap.get((cx + dx) + ',' + (cy + dy)) || []) {
+        for (const id of snap.get(pair(cx + dx, cy + dy)) || []) {
           if (Math.hypot(nodes[id].p[0] - p[0], nodes[id].p[1] - p[1]) < 3) return id;
         }
       }
-      const id = newNode(p, true), k = cx + ',' + cy;
+      const id = newNode(p, true), k = pair(cx, cy);
       if (!snap.has(k)) snap.set(k, []);
       snap.get(k).push(id);
       return id;
@@ -597,7 +756,8 @@ function buildGraph(lines, maxCut) {
   }
   // 行き止まりの端（タイルの端で切ったものを除く）を、3 m 以内のほかの道の途中へ継ぐ
   const deg = new Array(nodes.length).fill(0);
-  for (const e of edges) { deg[e.a]++; deg[e.b]++; }
+  const firstE = new Array(nodes.length);      // 点につながる、いちばん前の辺
+  for (const e of edges) { deg[e.a]++; deg[e.b]++; firstE[e.a] = firstE[e.a] || e; firstE[e.b] = firstE[e.b] || e; }
   const segs = new Map(), CELL = 10;
   edges.forEach((e, ei) => {
     for (let i = 0; i + 1 < e.pts.length; i++) {
@@ -605,9 +765,8 @@ function buildGraph(lines, maxCut) {
       const x0 = Math.floor(Math.min(a[0], b[0]) / CELL), x1 = Math.floor(Math.max(a[0], b[0]) / CELL);
       const y0 = Math.floor(Math.min(a[1], b[1]) / CELL), y1 = Math.floor(Math.max(a[1], b[1]) / CELL);
       for (let x = x0; x <= x1; x++) for (let y = y0; y <= y1; y++) {
-        const k = x + ',' + y;
-        if (!segs.has(k)) segs.set(k, []);
-        segs.get(k).push([ei, i]);
+        const k = pair(x, y), l = segs.get(k);
+        if (l) l.push([ei, i]); else segs.set(k, [[ei, i]]);
       }
     }
   });
@@ -617,11 +776,11 @@ function buildGraph(lines, maxCut) {
     if (deg[ni] !== 1 || nd.clip) return;
     const p = nd.p;
     // 行き止まりの辺が、その端へ向かう向き（継ぐ先がこの向きの先になければ継がない。並んだ 2 本の線路の端どうしなど）
-    const de = edges.find(x => x.a === ni || x.b === ni), dp = de.a === ni ? de.pts.slice(0, 2).reverse() : de.pts.slice(-2);
+    const de = firstE[ni], dp = de.a === ni ? de.pts.slice(0, 2).reverse() : de.pts.slice(-2);
     const dl = Math.hypot(dp[1][0] - dp[0][0], dp[1][1] - dp[0][1]) || 1, dd = [(dp[1][0] - dp[0][0]) / dl, (dp[1][1] - dp[0][1]) / dl];
     let best = null;
     const seen = new Set();
-    for (const [ei, i] of segs.get(Math.floor(p[0] / CELL) + ',' + Math.floor(p[1] / CELL)) || []) {
+    for (const [ei, i] of segs.get(pair(Math.floor(p[0] / CELL), Math.floor(p[1] / CELL))) || []) {
       const e = edges[ei];
       if (e.a === ni || e.b === ni || seen.has(ei * 1e5 + i)) continue;
       seen.add(ei * 1e5 + i);
@@ -654,7 +813,7 @@ function buildGraph(lines, maxCut) {
       pieces.push([start, mid, pts]);
       pts = [q]; start = mid; prevI = c.i;
       const dn = nodes[c.dead];
-      const dEdge = edges.find(x => x.a === c.dead || x.b === c.dead);
+      const dEdge = firstE[c.dead];
       if (Math.hypot(q[0] - dn.p[0], q[1] - dn.p[1]) < 0.3) alias.set(c.dead, mid);
       else addEdge(c.dead, mid, [dn.p, q], dEdge ? dEdge.info : e.info);
     }
@@ -737,17 +896,19 @@ function makeWorld(x0, y0, key, datas) {
   const fr = makeFrame(mlat(y0 + 1), (x0 + 1) / n * 360 - 180);
   const left = datas.length ? datas[0].left : true;
   const toPts = c => { const p = []; for (let i = 0; i + 1 < c.length; i += 2) p.push(fr.toXY(c[i], c[i + 1])); return p; };
-  const roadLines = [], railLines = [], stops = [];
+  const roadLines = [], railLines = [], stops = [], infos = new Map();      // infos: 線路の座標の並び -> その線の info（railHeights 用）
   for (const d of datas) {
     for (const [cls, ow, br, tu, s, e, c] of d.roads) if (ROAD[cls]) roadLines.push({ pts: toPts(c), s, e, info: { cls, ow, br, tu } });
     for (const [sub0, svc, br, tu, s, e, c] of d.rails) {
       if (svc) continue;                                     // 側線・車庫・渡り線は走らせない
-      railLines.push({ pts: toPts(c), s, e, info: { kind: sub0 === 'tram' ? 'tram' : 'rail', br, tu } });
+      const info = { kind: sub0 === 'tram' ? 'tram' : 'rail', br, tu };
+      infos.set(c, info);
+      railLines.push({ pts: toPts(c), s, e, info });
     }
     for (const [kind, name, lat, lon] of d.stops || []) stops.push({ kind: kind === 'tram_stop' ? 'tram' : 'rail', name, p: fr.toXY(lat, lon) });
   }
   const roads = buildGraph(roadLines, 5), rails = buildGraph(railLines, 15);
-  const w = { x0, y0, key, fr, left, roads, rails, stops, cars: [], trains: [], time: 0, ctrl: controls(roads) };
+  const w = { x0, y0, key, fr, left, roads, rails, stops, infos, cars: [], trains: [], time: 0, ctrl: controls(roads) };
   w.trap = findTraps(w);
   w.xing = findCrossings(roads, rails);
   spawnCars(w);
@@ -783,7 +944,7 @@ function spawnCars(w) {
     const color = t[2] ? t[2][Math.floor(rnd() * t[2].length)] : pick(CAR_COLORS)[0];
     const car = { e: ei, dir, lane, s: rnd() * e.len, v: 0, mesh: meshIx.get(t[0]), L: mesh.len, color, accent: t[3] || [0.2, 0.2, 0.2],
       vmax: ROAD[e.info.cls][0] * (0.85 + 0.3 * rnd()), off: laneOffset(w, e, lane), h: undefined, rr: null, next: null, prev: null,
-      a: 0, acc: (t[0] === 'bus' || t[0] === 'truck' ? 1.1 : 1.7) + 0.8 * rnd() };
+      a: 0, acc: (/bus|truck|coach/i.test(t[0]) && !/kei/i.test(t[0]) ? 1.1 : 1.7) + 0.8 * rnd() };
     car.v = car.vmax * 0.5;
     chooseNext(w, car);
     w.cars.push(car);
@@ -818,7 +979,7 @@ function findCrossings(roads, rails) {
       const a = e.pts[i], b = e.pts[i + 1];
       for (let x = Math.floor(Math.min(a[0], b[0]) / CELL); x <= Math.floor(Math.max(a[0], b[0]) / CELL); x++)
         for (let y = Math.floor(Math.min(a[1], b[1]) / CELL); y <= Math.floor(Math.max(a[1], b[1]) / CELL); y++) {
-          const k = x + ',' + y;
+          const k = pair(x, y);
           if (!grid.has(k)) grid.set(k, []);
           grid.get(k).push([a, b]);
         }
@@ -829,10 +990,13 @@ function findCrossings(roads, rails) {
     for (let i = 0; i + 1 < e.pts.length; i++) {
       const p = e.pts[i], q = e.pts[i + 1], rx = q[0] - p[0], ry = q[1] - p[1], rl = Math.hypot(rx, ry);
       if (rl < 1e-6) continue;
-      const seen = new Set();
+      let seen = null;
       for (let x = Math.floor(Math.min(p[0], q[0]) / CELL); x <= Math.floor(Math.max(p[0], q[0]) / CELL); x++)
         for (let y = Math.floor(Math.min(p[1], q[1]) / CELL); y <= Math.floor(Math.max(p[1], q[1]) / CELL); y++) {
-          for (const sg of grid.get(x + ',' + y) || []) {
+          const near = grid.get(pair(x, y));
+          if (!near) continue;
+          seen = seen || new Set();
+          for (const sg of near) {
             if (seen.has(sg)) continue;
             seen.add(sg);
             const [a, b] = sg, sx = b[0] - a[0], sy = b[1] - a[1], den = rx * sy - ry * sx, sl = Math.hypot(sx, sy);
@@ -1009,11 +1173,11 @@ function turnAt(tr, f) {
 }
 // 車がいまの辺から次の辺へ曲がるときの曲線（車線が変わらなければ前に作ったもの）
 function turnFor(w, car) {
-  const { edges } = w.roads, n = car.next, key = car.e + ',' + car.dir + ',' + n.e + ',' + n.dir + ',' + car.lane + ',' + car.off;
-  if (car.turnKey !== key) {
+  const { edges } = w.roads, n = car.next, k = car.turnKey;
+  if (!k || k[0] !== car.e || k[1] !== car.dir || k[2] !== n.e || k[3] !== n.dir || k[4] !== car.lane || k[5] !== car.off) {
     const ne = edges[n.e], lanes = ROAD[ne.info.cls][1];
     car.turn = makeTurn(edges[car.e], car.dir, car.off, ne, n.dir, laneOffset(w, ne, Math.min(car.lane, lanes - 1)));
-    car.turnKey = key;
+    car.turnKey = [car.e, car.dir, n.e, n.dir, car.lane, car.off];
   }
   return car.turn;
 }
@@ -1367,7 +1531,7 @@ function railLines(w) {
     for (let i = 0; i + 1 < p.pts.length; i++) {
       const a = p.pts[i], b = p.pts[i + 1], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 2));
       for (let k = 0; k <= n; k++) {
-        const x = a[0] + (b[0] - a[0]) * k / n, y = a[1] + (b[1] - a[1]) * k / n, key = Math.floor(x / CELL) + ',' + Math.floor(y / CELL);
+        const x = a[0] + (b[0] - a[0]) * k / n, y = a[1] + (b[1] - a[1]) * k / n, key = pair(Math.floor(x / CELL), Math.floor(y / CELL));
         if (!grid.has(key)) grid.set(key, []);
         grid.get(key).push([x, y]);
       }
@@ -1375,7 +1539,7 @@ function railLines(w) {
     const near = (x, y) => {
       const cx = Math.floor(x / CELL), cy = Math.floor(y / CELL);
       for (let dx = -1; dx <= 1; dx++) for (let dy = -1; dy <= 1; dy++) {
-        for (const q of grid.get((cx + dx) + ',' + (cy + dy)) || []) if (Math.hypot(q[0] - x, q[1] - y) < 8) return true;
+        for (const q of grid.get(pair(cx + dx, cy + dy)) || []) if (Math.hypot(q[0] - x, q[1] - y) < 8) return true;
       }
       return false;
     };
@@ -1484,7 +1648,7 @@ function reverseTrain(w, t) {
   while (t.route.length > 1 && L - g.edges[t.route[t.route.length - 1].e].len >= t.head) L -= g.edges[t.route.pop().e].len;
 }
 // 描く位置 q（routeAt の [x, y, 辺, 辺の a からの距離]）を、間隔の狭い並んだ線路から少し離す（線路の中心の間隔が SPREAD に
-// なるまで。分かれ目の近くで線路が寄っていく所では離さない）
+// なるまで。分かれ目の近くで線路が寄っていく所では離さない）。地図の線路が実際の高架から横にずれている所は、その分も直す
 const SPREAD = 3.4;
 function spread(w, q) {
   const e = w.rails.edges[q[2]], sd = w.rt.side[q[2]], n = sd.sep.length, f = q[3] / e.len * (n - 1), k = Math.min(Math.floor(f), n - 2), t = f - k;
@@ -1494,6 +1658,10 @@ function spread(w, q) {
     if (!sd.sd[j] || sep < 1.2) continue;
     const fade = Math.min(1, (sep - 1.2) / 1.0);
     m += wt * -sd.sd[j] * Math.max(0, (SPREAD - sep) / 2) * fade;      // となりの線路と反対の側へ
+  }
+  if (e.mv) {
+    const g = Math.min(Math.max(q[3] / e.len, 0), 1) * (e.mv.length - 1), i = Math.min(Math.floor(g), e.mv.length - 2);
+    m += e.mv[i] + (e.mv[i + 1] - e.mv[i]) * (g - i);
   }
   if (!m) return;
   const [, , tx, ty] = edgeAt(e, q[3]);
@@ -1509,7 +1677,7 @@ function spawnTrains(w) {
     p.bridge = lall ? lbr / lall : 0;
     const spec = CFG.train(p, w);
     if (!spec) continue;
-    const proto = spec.cars.map(([m, flip]) => ({ mesh: meshIx.get(m), L: meshes[m] && meshes[m].len, flip }));
+    const proto = spec.cars.map(([m, flip, west]) => ({ mesh: meshIx.get(m), west: meshIx.get(west || m), L: meshes[m] && meshes[m].len, flip }));
     if (proto.some(c => c.mesh === undefined)) continue;
     const total = proto.reduce((s, c) => s + c.L, 0) + spec.gap * (proto.length - 1);
     let fits = [...line.corr].filter(ei => g.edges[ei].len > total + 20 && !g.edges[ei].info.tu);
@@ -1658,8 +1826,44 @@ function stepTrains(w, dt) {
 // ---------------------------------------------------------------- 高さと描く値
 // 地面の高さ（楕円体高）。ズーム FINE_Z 以上の Flyover のタイルで分からなければ undefined
 function hAt(w, x, y) {
-  const [lat, lon] = w.fr.toLL(x, y), g = FL.groundAt(lat, lon);
-  return g && g.z >= FINE_Z ? g.h : undefined;
+  const [lat, lon] = w.fr.toLL(x, y), g = FL.groundAt(lat, lon, FINE_Z);
+  return g ? g.h : undefined;
+}
+// 線路の高さ（サーバーが写真の 3D から測ったもの。/api/rails、flyover/rails.py）を、辺ごとの e.hs（a から b へ等間隔、
+// 楕円体高 [m]、分からない所は NaN）にする。rows: 線路の並び（osm.ways の rails）、hs: それぞれの高さ [cm]。辺は線を
+// 切って角を丸めたものなので、辺の点からいちばん近い元の線の上の点の高さを使う。
+// sides: 地図の線路が実際の高架から横にずれている所で、左へずらす長さ [cm]（ずらさない線は null）。e.mv [m] にする
+function railHeights(w, rows, hs, sides) {
+  const of = new Map();
+  rows.forEach((r, i) => { const info = w.infos.get(r[6]); if (info && hs[i]) of.set(info, [r[6], hs[i], sides && sides[i]]); });
+  for (const e of w.rails.edges) {
+    if (!of.has(e.info)) continue;
+    const [c, h, sd] = of.get(e.info), P = [], cum = [0];
+    for (let i = 0; i + 1 < c.length; i += 2) P.push(w.fr.toXY(c[i], c[i + 1]));
+    for (let i = 1; i < P.length; i++) cum.push(cum[i - 1] + Math.hypot(P[i][0] - P[i - 1][0], P[i][1] - P[i - 1][1]));
+    const n = Math.max(2, Math.ceil(e.len / 2) + 1);
+    e.mv = sd ? new Float32Array(n) : null;
+    e.hs = Float32Array.from({ length: n }, (_, k) => {
+      const [x, y, tx, ty] = edgeAt(e, e.len * k / (n - 1));
+      let best = Infinity, at = 0, dir = 1;
+      for (let i = 0; i + 1 < P.length; i++) {
+        const [ax, ay] = P[i], dx = P[i + 1][0] - ax, dy = P[i + 1][1] - ay, l = cum[i + 1] - cum[i];
+        const t = Math.min(Math.max(((x - ax) * dx + (y - ay) * dy) / (l * l || 1), 0), 1), d = Math.hypot(ax + dx * t - x, ay + dy * t - y);
+        if (d < best) { best = d; at = cum[i] + l * t; dir = tx * dx + ty * dy < 0 ? -1 : 1; }
+      }
+      const f = at / cum[cum.length - 1] * (h.length - 1), j = Math.min(Math.floor(f), h.length - 2);
+      if (sd) e.mv[k] = dir * (sd[j] + (sd[j + 1] - sd[j]) * (f - j)) / 100;
+      return h[j] === null || h[j + 1] === null ? NaN : (h[j] + (h[j + 1] - h[j]) * (f - j)) / 100;
+    });
+  }
+}
+const RAIL_UP = 0.06;      // 測った高さ（枕木やバラストとレールをならした面）から、レールの上まで [m]
+// 線路の高さ。測ったものがなければ undefined
+function railH(e, u) {
+  if (!e.hs) return undefined;
+  const f = Math.min(Math.max(u / e.len, 0), 1) * (e.hs.length - 1), j = Math.min(Math.floor(f), e.hs.length - 2);
+  const h = e.hs[j] + (e.hs[j + 1] - e.hs[j]) * (f - j);
+  return Number.isNaN(h) ? undefined : h;
 }
 // deck [m]: 長い高架（新幹線）の上の高さ。橋の両端は遠く（読んでいない所）にあることが多いので、その点の前後 250 m の
 // 地面の高さの、低いほうから 4 分の 1 の所に足す（駅の大きな屋根の上や、高架そのものの上を地面と測った所に引っぱられない
@@ -1684,8 +1888,9 @@ function edgeH(w, e, u, x, y, deck) {
 }
 const STEER_C = Math.cos(35 * RAD), STEER_S = Math.sin(35 * RAD);
 const steerStat = { n: 0, over: 0 };      // 調べる用: 描いた車の数と、そのうち前の車軸の進む向きと車体の向きが 40 度より開いたもの
-let nInst = 0, lastT = 0, activeNow = false, shown = true, paused = false;
+let nInst = 0, lastT = 0, activeNow = false, shown = params.get('cars') !== '0', paused = false;
 let draws = [];        // [形の番号, 最初のインスタンス, 数]
+let shelf = null, builtOnly = false;      // 調べる用: 見本棚（下の showroom）と、写真から切り出した形を使わない印
 const byMesh = names.map(() => []);
 const camLL = () => { const g = geodetic(cam.pos); return [g[0] / RAD, g[1] / RAD]; };
 const toEcef = (w, x, y, h) => { const [lat, lon] = w.fr.toLL(x, y); return ecef(lat * RAD, lon * RAD, h); };
@@ -1695,11 +1900,11 @@ function place(mesh, w, xf, yf, hf, xb, yb, hb, color, accent, kind, front, rear
   const mid = mul(add(pf, pb), 0.5), fwd = norm(sub(pf, pb));
   const side = norm(cross(norm(mid), fwd)), up = cross(fwd, side);
   // 写真の電車なら、組み立てた運転台などの色は、写真の側面から取った色
-  const ph = photos.get(mesh);
+  const ph = builtOnly ? null : photos.get(mesh);
   if (ph && ph.paint) { color = ph.paint; accent = ph.accent || ph.paint; }
   // 形の原点は車体の真ん中の真下。前後の点の真ん中から、形の長さの半分ずつ
   byMesh[mesh].push([mid[0] - cam.pos[0], mid[1] - cam.pos[1], mid[2] - cam.pos[2], rear, fwd[0], fwd[1], fwd[2], kind,
-    up[0], up[1], up[2], 0, color[0], color[1], color[2], 0, accent[0], accent[1], accent[2], front]);
+    up[0], up[1], up[2], meshes[names[mesh]].len, color[0], color[1], color[2], meshes[names[mesh]].wid, accent[0], accent[1], accent[2], front]);
 }
 function update(now) {
   const dt = lastT && !paused ? Math.min((now - lastT) / 1000, 0.1) : 0;
@@ -1713,6 +1918,16 @@ function update(now) {
   stepTrains(w, dt);
   if (!shown) return;
   byMesh.forEach(l => { l.length = 0; });
+  if (shelf) {
+    const [x0, y0] = w.fr.toXY(shelf.lat, shelf.lon);
+    for (const [n, dx, dy, color, accent] of shelf.items) {
+      const L = meshes[n].len, x = x0 + dx, y = y0 + dy;
+      place(meshIx.get(n), w, x, y - L / 2, shelf.h, x, y + L / 2, shelf.h, color || [0.88, 0.89, 0.9], accent || color || [0.5, 0.5, 0.5], RAIL.test(n) ? 1 : 0, 1, -1);
+    }
+    activeNow = true;
+    fillInst();
+    return;
+  }
   const [clat, clon] = camLL(), [cx, cy] = w.fr.toXY(clat, clon), R2 = DRAW_R * DRAW_R;
   const sm = Math.min(1, dt * 4);
   const { edges } = w.roads;
@@ -1761,16 +1976,28 @@ function update(now) {
       const ea = rg.edges[qa[2]], eb = rg.edges[qb[2]];
       if (ea.info.tu || eb.info.tu) return;
       spread(w, qa); spread(w, qb);
-      const ha = edgeH(w, ea, qa[3], qa[0], qa[1], s.deck), hb = edgeH(w, eb, qb[3], qb[0], qb[1], s.deck);
+      // 高さは、測った線路の高さ。前か後ろのどちらかが分からなければ、両方を地面の高さから決める（混ぜると傾くので）。
+      // どちらの場合も、写真の 3D がまだ粗い（FINE_Z より粗いタイルしかない）所では描かない
+      let ha = railH(ea, qa[3]), hb = railH(eb, qb[3]), lift = Math.min(s.lift || 0, RAIL_UP);
+      if (ha === undefined || hb === undefined) {
+        lift = s.lift || 0;
+        ha = edgeH(w, ea, qa[3], qa[0], qa[1], s.deck); hb = edgeH(w, eb, qb[3], qb[0], qb[1], s.deck);
+      } else if (hAt(w, qa[0], qa[1]) === undefined || hAt(w, qb[0], qb[1]) === undefined) return;
       if (ha === undefined || hb === undefined) return;
       // 端の灯火: 編成の先頭の端は前照灯、最後の端は尾灯
       const hiEnd = i === 0 ? 1 : 0, loEnd = i === t.cars.length - 1 ? -1 : 0;
-      const lift = s.lift || 0;
-      if (!c.flip) place(c.mesh, w, qa[0], qa[1], ha + lift, qb[0], qb[1], hb + lift, t.color, t.accent, 1, hiEnd, loEnd);
-      else place(c.mesh, w, qb[0], qb[1], hb + lift, qa[0], qa[1], ha + lift, t.color, t.accent, 1, loEnd, hiEnd);
+      // 左右の色が違う電車は、前（運転台）が西を向くとき、左右を入れ替えた形（west）にする（海の側がいつも同じ色になるよう）
+      const mesh = (qa[0] > qb[0]) !== !!c.flip ? c.mesh : c.west;
+      if (!c.flip) place(mesh, w, qa[0], qa[1], ha + lift, qb[0], qb[1], hb + lift, t.color, t.accent, 1, hiEnd, loEnd);
+      else place(mesh, w, qb[0], qb[1], hb + lift, qa[0], qa[1], ha + lift, t.color, t.accent, 1, loEnd, hiEnd);
       activeNow = true;
     });
   }
+  fillInst();
+}
+const RAIL = /^m?(aitram|kiha|e?521|e7)/i;
+// byMesh に置いたものを、GPU のインスタンスの入れ物に書く
+function fillInst() {
   let k = 0;
   byMesh.forEach((l, mi) => {
     const start = k;
@@ -1784,16 +2011,22 @@ function update(now) {
 const uniData = new Float32Array(20);
 function draw(pass, vp, samples, frameGroup, H) {
   if (!nInst || !shown) return;
-  const pipe = pipeFor(samples);
+  const pipe = pipeFor(samples), mpipe = models.size ? modelPipeFor(samples) : null, spipe = shadePipeFor(samples);
   if (!pipe) return;
   uniData.set(vp);
   uniData[16] = 2 * Math.tan(fovy(1) / 2) / Math.max(H || 1000, 1);
   device.queue.writeBuffer(uniBuf, 0, uniData);
-  pass.setPipeline(pipe);
   pass.setBindGroup(0, group); pass.setBindGroup(1, frameGroup);
+  if (spipe) { pass.setPipeline(spipe); for (const [, start, count] of draws) pass.draw(6, count, 0, start); }     // 影を先に
+  if (mpipe) {
+    pass.setPipeline(mpipe);
+    pass.setVertexBuffer(0, modelBuf); pass.setBindGroup(2, modelGroup);
+    for (const [mi, start, count] of draws) { const m = models.get(mi); if (m) pass.draw(m[1], count, m[0], start); }
+  }
+  pass.setPipeline(pipe);
   pass.setVertexBuffer(0, vbuf);
   // 形を組み立てたもの。写真から切り出した形のあるものは、夜の灯火だけ（写真のパイプラインができるまでは全部）
-  const ppipe = photos.size ? photoPipeFor(samples) : null;
+  const ppipe = photos.size && !builtOnly ? photoPipeFor(samples) : null;
   for (const [mi, start, count] of draws) {
     const ph = ppipe && photos.get(mi), m = ph ? ph.lamp : mi;
     if (meshes[names[m]].count) pass.draw(meshes[names[m]].count, count, first[m], start);
@@ -1811,14 +2044,29 @@ function draw(pass, vp, samples, frameGroup, H) {
   }
 }
 return {
-  on: true, update, draw,
+  on: true, prefetch, update, draw,
   toggle: () => { shown = !shown; nInst = 0; return shown; },
   get shown() { return shown; },
   get active() { return activeNow && shown; },
   get pending() { return loadingKey !== '' || justLoaded; },
   // 調べる用: 止める（true）・動かす（false）
   pause: (v = !paused) => { paused = v; return paused; },
+  // 調べる用: 見本棚。items [形, 東へ m, 北へ m, 色, 帯の色] を、南を前にして、緯度 lat 経度 lon 高さ h [m] に並べて、それだけを描く
+  // （null で戻す）。built: 写真から切り出した形を使わない
+  showroom: (s, built = builtOnly) => { shelf = s; builtOnly = built; },
   world: () => block,                                     // いまの区画の車と電車（調べる用）
+  // 調べる用: 線路の、測った高さ（e.hs）と、測ったものがないときに使う高さ [種類, 橋か, 緯度, 経度, 測った高さ, 地面からの高さ]
+  railHeights: (step = 20, deck) => {
+    const out = [], w = block;
+    if (w) for (const e of w.rails.edges) {
+      if (e.info.tu) continue;
+      for (let u = 0; u < e.len; u += step) {
+        const [x, y] = edgeAt(e, u);
+        out.push([e.info.kind, !!e.info.br, ...w.fr.toLL(x, y), railH(e, u), edgeH(w, e, u, x, y, deck)]);
+      }
+    }
+    return out;
+  },
   // 調べる用: 車と電車を sec 秒ぶん進める（dt 秒ずつ。描かない）
   sim: (sec, dt = 0.1) => { if (block) for (let k = 0; k * dt < sec; k++) { stepCars(block, dt); stepTrains(block, dt); } },
   // 調べる用: 描くもののうちカメラに近いものの [距離 m, 形, 緯度, 経度, 高さ]

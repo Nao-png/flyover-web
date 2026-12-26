@@ -281,6 +281,8 @@ function keyAction(e) {
   return null;
 }
 addEventListener('keydown', e => {
+  if (e.key === 'Escape' && prefs && prefs.open) { prefs.toggle(false); return; }
+  if (e.target.closest && e.target.closest('#settings')) return;       // 設定画面の中では、ボタンやつまみの操作に使う
   if (e.target.closest && e.target.closest('input, textarea')) {
     if (e.key === 'Escape') { e.target.blur(); hideResults(); }
     return;
@@ -289,6 +291,7 @@ addEventListener('keydown', e => {
   alt = e.altKey;
   if (e.key === '/') { e.preventDefault(); searchInput.focus(); searchInput.select(); return; }
   if (e.key === '?') { toggleHelp(); return; }
+  if (e.key === ',' && prefs) { prefs.toggle(); return; }
   if (e.key === 'Escape') { toggleHelp(false); return; }
   const act = keyAction(e);
   if (act) {
@@ -304,9 +307,9 @@ addEventListener('keydown', e => {
     case 'u': resetView({ top: true }); break;
     case 'r': resetView({ north: true, top: true }); break;
     case 'o': set2D(!GE.mode2D); break;
-    case 'g': if (GE.atmosphere && !GE.appleOnly) setLook(GE.look() === 'apple' ? 'google' : 'apple'); break;
-    case 'c': if (GE.cloudsAvailable) setClouds(!GE.clouds()); break;
-    case 'f': if (GE.dofAvailable) GE.setDof(GE.dof() > 0 ? 0 : 1); break;     // 被写界深度を入れる・切る
+    case 'g': if (GE.atmosphere && !GE.appleOnly) GE.setLook(GE.look() === 'apple' ? 'google' : 'apple'); break;
+    case 'c': if (GE.cloudsAvailable) GE.setClouds(!GE.clouds()); break;
+    case 'f': if (prefs) prefs.toggleDof(); else GE.toggleDof(); break;     // 被写界深度を入れる・切る（強さはそのまま）
     case 'v': if (GE.traffic && GE.traffic.on) { GE.traffic.toggle(); GE.redraw(); } break;   // 走る車と電車を出す・消す（takaoka.html）
     case 'p': screenshot(e.shiftKey ? '4k' : 'screen'); break;
     case ' ': e.preventDefault(); stopAll(); held.clear(); break;
@@ -387,28 +390,11 @@ function set2D(on) {
   if (on) resetView({ top: true });
 }
 dimBtn.onclick = () => set2D(!GE.mode2D);
-// 色合い（A: Apple マップ、G: 大気あり）
-const lookBtn = $('look-btn');
-function setLook(name) {
-  GE.setLook(name);
-  lookBtn.textContent = name === 'apple' ? 'A' : 'G';
-  lookBtn.title = `色合い: ${name === 'apple' ? 'Apple マップ（大気なし）' : '大気あり'}（G で切り替え）`;
-}
-lookBtn.onclick = () => setLook(GE.look() === 'apple' ? 'google' : 'apple');
-// apple 専用のページ（gpu-apple.html）では切り替えない（ボタンを出さず、選んだ色合いをブラウザーに書き込まない）
-lookBtn.hidden = !GE.atmosphere || GE.appleOnly;
-if (!GE.appleOnly) setLook(GE.look());
-// 雲（出す・消す）。?clouds=0 では雲の仕組みがないので、ボタンも出さない。始めはボタンの見た目だけ合わせる
-// （ブラウザーに書き込まない）
-const cloudBtn = $('cloud-btn');
-function showClouds(on) {
-  cloudBtn.style.opacity = on ? '1' : '0.45';
-  cloudBtn.title = `雲: ${on ? '出す' : '消す'}（C で切り替え）`;
-}
-function setClouds(on) { GE.setClouds(on); showClouds(on); }
-cloudBtn.onclick = () => setClouds(!GE.clouds());
-cloudBtn.hidden = !GE.cloudsAvailable;
-if (GE.cloudsAvailable) showClouds(GE.clouds());
+// 色合い（apple: Apple マップ、google: 大気あり）と雲。設定画面か G・C キーで変える（ボタンはない）。
+// apple 専用のページ（gpu-apple.html）では、色合いを変えず、ブラウザーにも書き込まない
+if (!GE.appleOnly) GE.setLook(GE.look());
+// 設定画面（gpu-prefs.js）
+const prefs = typeof makePrefsPanel === 'function' ? makePrefsPanel(GE) : null;
 
 // スクリーンショット: 地球儀と 3D だけを PNG で保存する。大きさは今の画面か、HD・2K・4K。右下に出典を入れる
 const SHOT_SIZES = { screen: null, hd: [1920, 1080], '2k': [2560, 1440], '4k': [3840, 2160] };
@@ -612,5 +598,5 @@ $('search-form').addEventListener('submit', async e => {
   }
 });
 
-window.gpuEarth = { GE, resetView, zoomTo, flyToPlace, screenshot, set2D, setLook };   // コンソールから触る用
+window.gpuEarth = { GE, resetView, zoomTo, flyToPlace, screenshot, set2D, setLook: GE.setLook };   // コンソールから触る用
 });

@@ -36,3 +36,7 @@ def test_index_is_an_octree_with_heights():
 def test_rejects_other_files():
     with pytest.raises(ValueError):
         c3mm.Index(b"C3MM" + struct.pack("<HHI", 1, 0, 0))
+
+
+def test_heights_is_the_same_as_index():
+    assert c3mm.heights(_index()) == c3mm.Index(_index()).heights

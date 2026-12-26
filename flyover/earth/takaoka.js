@@ -1,21 +1,35 @@
 // 高岡専用のビューア（takaoka.html）の設定: 走らせる電車と、はじめに見る場所。gpu-traffic.js が読む（TRAFFIC_CONFIG）。
 // 線路の名前は地図のデータ（OpenFreeMap のベクタータイル）にないので、線路の向きで分ける:
-// - 路面電車（万葉線）: アイトラム（MLRV1000 形。2 車体。車庫に止まっている赤い車両の写真を使う）
-// - 南北に向いた線路（氷見線・城端線）: キハ 40 形（1〜2 両。高岡駅の側線に止まっている、忍者ハットリくんの絵の車両の写真を使う）
-// - 東西に向いた、ほとんど高架の線路（北陸新幹線）: E7 系（12 両。東京の田端の車両基地に止まっている車両の写真を使う）
-// - 東西に向いた線路（あいの風とやま鉄道）: 521 系（2 両。富山駅の東の車両基地に止まっている車両の写真を使う）
-// - 車: 止まっている車の写真を使う（駐車場のミニバン、黒い車 2 台、青い車、軽自動車 2 台、トラック、加越能バスの路線バスと観光バス）。
-//   軽トラックは組み立てた形
-// 写真を切り出せないとき（写真が撮り直されて、そこに電車がいなくなったときなど）は、組み立てた形を、写真をもとにしたおおよその色で描く
+// - 路面電車（万葉線）: アイトラム（MLRV1000 形。2 車体）
+// - 南北に向いた線路（氷見線・城端線）: キハ 40 形（1〜2 両。朱色のものと、ときどき、高岡駅の側線に止まっている
+//   忍者ハットリくんの絵の車両を写真から切り出したもの）
+// - 東西に向いた、ほとんど高架の線路（北陸新幹線）: E7 系（12 両）
+// - 東西に向いた線路（あいの風とやま鉄道）: 521 系（2 両。海の側（北）が青、山の側（南）が緑）
+// - 車: 背の高い軽自動車・小さいハッチバック・ミニバン・プリウス・SUV・軽トラック・中型トラック・加越能バス
+// 形は gpu-models.js（参考写真と公開されている寸法をもとに作ったもの）。?carve=1 なら、前の、止まっている車両を写真の 3D から
+// 切り出した形を使う（写真を切り出せないときは、組み立てた簡単な形）
 'use strict';
 const TRAFFIC_CONFIG = (() => {
+  const CARVE = new URLSearchParams(location.search).get('carve') === '1';
   const AITRAM_RED = [0.68, 0.19, 0.15];      // 写真のアイトラムの赤（組み立てた運転台の色）
   const KIHA_BLUE = [0.55, 0.75, 0.82];       // 写真のキハ 40 の水色（写真がないとき）
   const E7_WHITE = [0.61, 0.66, 0.71], E7_BLUE = [0.22, 0.34, 0.58];   // 写真の E7 系の白い車体と、鼻の上の青
   // 線 p（kind: rail か tram、ns: 南北向きか、len: 長さ [m]）に走らせる電車。cars: [形, 向きを逆にするか] を先頭から。
   // v 速さ [m/s]、accel・brake 加速度と減速度 [m/s²]、dwell 駅に止まる秒数、turn 端で折り返すまでの秒数、every 何 m に 1 編成か、
-  // near 駅の点から何 m の線路までを、その駅とみなすか、gap 車両の間 [m]、lift レールの上の高さ（地面から）[m]、deck 橋の上で足す高さ [m]（長い高架）
-  function train(p) {
+  // near 駅の点から何 m の線路までを、その駅とみなすか、gap 車両の間 [m]、lift レールの上の高さ（地面から。線路の高さを測れた所では使わない）[m]、deck 橋の上で足す高さ [m]（長い高架）
+  function train(p) { return CARVE ? carvedTrain(p) : modelTrain(p); }
+  // cars: [形, 向きを逆にするか, 前が西を向くときの形（左右の色が違う 521 系）]。車両の間は形に入っている（gap 0）
+  function modelTrain(p) {
+    const t = carvedTrain(p), one = [1, 1, 1];
+    if (p.kind === 'tram') return { ...t, cars: [['mAitramA', false], ['mAitramB', true]], gap: 0, color: one, accent: one };
+    if (!p.ns && p.bridge > 0.6) {      // パンタグラフは 3 号車と 7 号車
+      const mid = Array.from({ length: 10 }, (_, i) => [i === 1 || i === 5 ? 'mE7p' : 'mE7m', false]);
+      return { ...t, cars: [['mE7a', false], ...mid, ['mE7a', true]], gap: 0, color: one, accent: one };
+    }
+    if (p.ns) return Math.random() < 0.3 ? t : { ...t, cars: t.cars.map(([, f]) => ['mKiha', f]), gap: 0, color: one, accent: one };
+    return { ...t, cars: [['m521a', false, 'm521aH'], ['m521b', true, 'm521bH']], gap: 0, color: one, accent: one };
+  }
+  function carvedTrain(p) {
     if (p.kind === 'tram') {
       return { cars: [['aitramA', false], ['aitramB', true]], v: 9, accel: 0.9, brake: 1.0, dwell: 20, turn: 40, every: 1500,
         near: 30, gap: 0.25, lift: 0.02, color: AITRAM_RED, accent: AITRAM_RED };
@@ -44,7 +58,7 @@ const TRAFFIC_CONFIG = (() => {
   // （写真から求めた色の代わり）、nose: 前の細くなる鼻の長さ [m]（中の板をそこで止め、fit では形を変えない）、panels: false なら中の板を
   // 付けない（写真の車体が屋根の近くで細く、板がはみ出すとき）、fit: 1 m ごとに、側面の外側を実物の幅に伸び縮みさせる
   // 写真が撮り直されて、そこに電車がいなくなれば、形を組み立てたもの（gpu-vehicles.js）を使う
-  const carved = {
+  const carvedAll = {
     // 万葉線の米島口の車庫のアイトラム（赤）。庫の側（右）は建物が、西の端は隣の電車がくっついているので、東半分の
     // 左側を使う（右側はそれを左右に映したもの）。前の顔は隠れて撮れていないので、運転台は組み立てた形に、側面の写真を
     // 切り貼りしたもの
@@ -100,11 +114,14 @@ const TRAFFIC_CONFIG = (() => {
     // 高岡駅の北の青い車
     pBlue: { a: [36.74657, 137.017609], b: [36.74654, 137.017627], L: 4.1, W: 1.72, H: 1.5, keep: 'none', base: 'compact' },
   };
-  // 走る車の種類 [形, 重み, 色（null なら決まった色から）]。p で始まるものは写真から切り出したもの（色は写真のまま）。
-  // 軽トラックは、よい写真の車が見つからないので組み立てた形
-  const cars = [['pMinivan', 16, null], ['pBlack1', 16, null], ['pBlack2', 16, null], ['pBlue', 14, null], ['pKei1', 14, null],
-    ['pKei2', 14, null], ['keiTruck', 5, [[0.92, 0.92, 0.9]]],
-    ['pTruck', 5, null], ['pBus', 2, null], ['pCoach', 1, null]];
+  // 走る車の種類 [形, 重み, 色（null なら決まった色から）]
+  const WHITE = [0.93, 0.93, 0.92], CREAM = [0.9, 0.86, 0.75], one = [[1, 1, 1]];
+  const cars = CARVE ? [['pMinivan', 16, null], ['pBlack1', 16, null], ['pBlack2', 16, null], ['pBlue', 14, null], ['pKei1', 14, null],
+    ['pKei2', 14, null], ['keiTruck', 5, [[0.92, 0.92, 0.9]]], ['pTruck', 5, null], ['pBus', 2, null], ['pCoach', 1, null]]
+    : [['mBox', 30, null], ['mHatch', 21, null], ['mVan', 16, null], ['mSuv', 13, null], ['mPrius', 11, null],
+      ['mKeiTruck', 7, [WHITE, WHITE, WHITE, [0.72, 0.74, 0.76]]], ['mTruck', 4, [CREAM, WHITE, [0.3, 0.5, 0.75]]], ['mBus', 2, one], ['mCoach', 1, one]];
+  // 切り出すのは使うものだけ
+  const carved = CARVE ? carvedAll : { kiha40: carvedAll.kiha40 };
   return { train, carved, cars };
 })();
 // はじめに見る場所（URL に # の場所がなければ）: 高岡駅の北口のあたりを、南西に見下ろす

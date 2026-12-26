@@ -75,7 +75,7 @@ function setView(lat, lon, h, heading, tilt) {
   cam.up = norm(cross(right, cam.dir));
   dirty = true;
 }
-let dirty = true;
+let dirty = true, carsDirty = false;       // carsDirty: 車と電車が動いただけ（動かないものは描き直さなくてよい。下の sameScene）
 let selStale = true;     // 選んだあとにタイルが届いた（選び直すと描けるものが増える）
 // URL の # の視点（#緯度,経度,高度m,方位h,傾きt。gpu-ui.js と同じ）を、ここでも先に入れておく。gpu-ui.js が動くのは
 // 描くパイプラインができてからなので、それまでの間に読み始めるタイル（prefetch）を、その視点で選ぶため
@@ -132,6 +132,10 @@ const seasonMark = (buf, planes, fine) => new Promise((resolve, reject) => {
     [buf.buffer, ...(planes || []).flatMap(p => p && p.y ? [p.y.buffer, p.uv.buffer] : [])]);
 });
 const SAMPLES = Number(params.get('msaa')) === 1 ? 1 : 4;
+// 画面の 1 CSS px を、縦横何画素で描くか。?res=0.75 などで、画面の解像度の何倍で描くか（0.25〜1、既定 1。小さくすると軽くなり、
+// ブラウザーが画面の大きさに引き伸ばす）。スクリーンショット（shot）は縮めない
+const RES = Math.min(Math.max(num('res', 1), 0.25), 1);
+const pixelRatio = () => (devicePixelRatio || 1) * RES;
 // 読む順（Flyover と地面のタイル）。?loadorder=center で前の順（画面の中央に近いものから）。ふだんはカメラに近いものから
 const LOAD_CENTER = params.get('loadorder') === 'center';
 
@@ -142,7 +146,7 @@ const DAY_LOOK = typeof dayAerial === 'function';
 // 空の雲（gpu-clouds.js。takram の three-geospatial の雲を移したもの）。?clouds=0.4 などで雲の量（0〜1、既定 0.3）、
 // ?clouds=0 で雲の仕組みごとなし。apple 専用のページでは雲を出さない（gpu-clouds.js も読み込まない）
 const CLOUDS = APPLE_ONLY ? 0 : Math.min(Math.max(num('clouds', 0.3), 0), 1);
-// 雲を出すか（画面のボタンと C キーで切り替える。選んだものはブラウザーに取っておく）
+// 雲を出すか（設定画面と C キーで切り替える。選んだものはブラウザーに取っておく）
 let cloudsOn = (() => { try { return localStorage.getItem('clouds') !== '0'; } catch (e) { return true; } })();
 // 水面の波を動かすか（波の作り方と水面の描き方は gpu-water.js）。
 // ?light= の光で色合いが google のときは波が動く（fr.ngrid.w が時刻。描き続けるので重い）。?light= のない昼は止めておく（水面が画面に
@@ -175,7 +179,7 @@ const flyLayout = device.createBindGroupLayout({ entries: [uniformEntry,
   { binding: 1, visibility: FR, sampler: {} }, { binding: 2, visibility: FR, texture: {} }, { binding: 3, visibility: FR, texture: {} },
   { binding: 4, visibility: FR, texture: {} }, { binding: 5, visibility: FR, texture: {} }, { binding: 6, visibility: FR, texture: {} },
   { binding: 7, visibility: FR, texture: { viewDimension: '3d' } }, { binding: 8, visibility: FR, sampler: {} },
-  { binding: 9, visibility: FR, texture: {} }] });
+  { binding: 9, visibility: FR, texture: {} }, { binding: 10, visibility: FR, texture: {} }] });
 // 水面の波の画像（WATER か夜景でなければ 1 画素の空のもの）。作る計算（makeWaveData、FFT を 64 コマ）は 0.16 秒ほど
 // かかり、起動のときにここで待つと、タイルを読み始めるのもパイプラインを作り始めるのも遅れたので、作業用のスレッドで
 // 作る。届くまでは波のない平らな水面（中身は 0。画面に描けるようになる 1 秒ほど前には届く）
@@ -345,9 +349,9 @@ const cloudCompPipeDesc = CN ? {
   fragment: { module: globeModule, entryPoint: 'fsCloudComp', targets: [{ format: SCENE_FMT,
     blend: { color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } }] },
   primitive: { topology: 'triangle-list' } } : null;
-// 雲の画像（縦横 1/3）。空の分（sky）と、地面や建物の手前の分（over）。どちらも 2 枚を交互に使い（前のコマの画像を
+// 雲の画像（縦横 1/3。?clouddiv=2 で細かく、?clouddiv=4 で粗く）。空の分（sky）と、地面や建物の手前の分（over）。どちらも 2 枚を交互に使い（前のコマの画像を
 // 読んで、もう 1 枚に書く）、カメラが止まっている間はコマを重ねて平均する
-const CLOUD_DIV = 3;
+const CLOUD_DIV = Math.min(Math.max(num('clouddiv', 3), 1), 8);
 function cloudAccumTarget(w, h) {
   const texs = [0, 1].map(() => device.createTexture({ size: [Math.ceil(w / CLOUD_DIV), Math.ceil(h / CLOUD_DIV)], format: 'rgba16float',
     usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }));
@@ -449,13 +453,17 @@ const oitModule = device.createShaderModule({ code: OIT_WGSL });
 // タイルを選んで読み始めておく（下の prefetch）。描くのと GE.ready は、できてから。作り始めるのは、写真を GPU に
 // 載せるのに使う小さなパイプライン（下の extPipes・bcPipe など）ができてから（同時に作ると、それが後回しになり、
 // タイルを読み始めるのが遅れた）
-let pipesMain = null, pipes1 = null, oitPipe = null, pipesOne = null;
-const startPipes = () => Promise.all([makePipes(SAMPLES), SAMPLES === 1 ? null : makePipes(1),
+//
+// 順番: 止まった画面のもの（pipesMain）ができたら描き始め、動かしている間に使う MSAA なしのもの（pipesOne）と雲は、そのあとに
+// 作る。pipesOne ができるまでは、動かしている間も pipesMain で描く
+let pipesMain = null, oitPipe = null, pipesOne = null;
+const startPipes = () => Promise.all([makePipes(SAMPLES),
   device.createRenderPipelineAsync({ layout: 'auto', vertex: { module: oitModule, entryPoint: 'vs' },
     fragment: { module: oitModule, entryPoint: 'fs', targets: [{ format: SCENE_FMT, blend: {
       color: { srcFactor: 'src-alpha', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'zero', dstFactor: 'one' } } }] },
     primitive: { topology: 'triangle-list' } })])
-  .then(([main, one, oit]) => { pipesMain = main; pipes1 = one; oitPipe = oit; pipesOne = one || main; });
+  .then(([main, oit]) => { oitPipe = oit; pipesMain = main; if (SAMPLES === 1) pipesOne = main; });
+const startPipesOne = () => SAMPLES === 1 ? null : makePipes(1).then(one => { pipesOne = one; dirty = true; });
 
 // ---------------------------------------------------------------- 建物の影の地図（SHADOWS のとき）
 // 太陽から見た正射影で、建物（Flyover のメッシュ。木のスプラットは影を落とさない）の深さを描く。範囲は、カメラの真下の
@@ -626,8 +634,10 @@ const shadowGroup = device.createBindGroup({ layout: shadowLayout, entries: [{ b
 const shadowPipeDesc = CN ? {
   layout: device.createPipelineLayout({ bindGroupLayouts: [shadowLayout, frameLayoutC] }),
   compute: { module: device.createShaderModule({ code: ATMO_BASE_WGSL + CLOUD.shadowCS }), entryPoint: 'cloudShadowMain' } } : null;
-// 雲のパイプラインを裏で作る（建物などのパイプラインは、ここまでにできている）
-if (CN) {
+// 雲のパイプラインを裏で作る。作るのに時間がかかり、同時に作るとほかのパイプラインが待たされるので、建物などを描く
+// パイプラインができてから呼ぶ（下の pipesOneP）
+function startCloudPipes() {
+  if (!CN) return;
   Promise.all([clGen.make(), device.createRenderPipelineAsync(cloudPipeDesc),
     ...overPipeDescs.map(d => device.createRenderPipelineAsync(d)), device.createRenderPipelineAsync(cloudCompPipeDesc),
     device.createComputePipelineAsync(shadowPipeDesc)])
@@ -705,7 +715,7 @@ if (ATMOSPHERE && floatFilter) {
       return t;
     };
     atmoT2 = tex(256, 64, 1, data.transmittance); atmoT3 = tex(256, 128, 32, data.scattering);
-    if (light && light.sun && !light.check) Object.assign(lightNow, SUNLIGHT.light(data, light.sun[1]));
+    if (light && light.sun && !light.check && !light.fixed) Object.assign(lightNow, SUNLIGHT.light(data, light.sun[1]));
     groupMain = frameBind(frameMain); groupPick = frameBind(framePick); groupLut = lutFrameBind(); groupAer = aerFrameBind();
     atmoReady = true; dirty = true;
   };
@@ -805,10 +815,10 @@ const { indices, indexBuffer, heightRange, UNKNOWN_RANGE, GROUND_UPLOADS_PER_FRA
 const FL = await makeFlyover(device, { cfg, params, cam, fovy, hostBase, geoid, light, NIGHT, WATER, season, seasonStat, seasonWorker, seasonMark,
   LOAD_CENTER, flyLayout, linear, repeat, uniformBuffer, waveView, waveSampler, TX, GR,
   redraw: () => { dirty = true; }, restale: () => { selStale = true; }, changed: () => { selStale = dirty = true; },
-  isStill: now => now - movedAt >= STILL_MS, frameMs: () => cpuMs });
-// 走る車と電車（gpu-traffic.js。高岡専用のビューア takaoka.html のように、ページが読み込んだときだけ）
-const TF = typeof makeTraffic === 'function' ? makeTraffic(device, { params, cam, hostBase, FL, heightAt, ATMO_WGSL, frameLayout,
-  SCENE_FMT, DEPTH, SAMPLES, NIGHT, NIGHTLIKE, DUSK_K, HDR, fovy }) : null;
+  isStill: now => now - movedAt >= STILL_MS });
+// 走る車と電車（gpu-traffic.js。高岡専用のビューア takaoka.html のように、ページが読み込んだときだけ）。形を作るのに 0.2 秒ほど
+// かかるので、タイルを読み始めてから作る（下の「毎コマ」）
+let TF = null;
 const { RAW, hevcStat, flySphere, flyRoots, uploads, capturedKnown, z20Key, capturedOf, readyLog, flyLog, selectFlyover, flyUploads } = FL;
 
 // ---------------------------------------------------------------- 描く
@@ -871,6 +881,12 @@ function prepare(W, H, cssH, force = false, fast = false) {
   flushUploads();
   upMs = performance.now() - t2;
   const { list, fly } = sel;
+  // 道路や水面の画像があとから付いたら（FL.mapsRev）、描く命令の束と、タイルごとの値と、取っておいた絵を作り直す
+  if (sel.maps !== FL.mapsRev) {
+    if (sel.maps !== undefined) { sel._bundles = null; lastUniSel = null; }
+    sel.maps = FL.mapsRev;
+    if (kept.maps !== sel.maps) { kept.maps = sel.maps; kept.data = null; }
+  }
   const n = Math.min(list.length, MAX_DRAW), nf = Math.min(fly.length, MAX_DRAW - n);
   let uniSame = lastUniSel === sel && lastUniCam && lastUniVp &&
     lastUniCam[0] === cam.pos[0] && lastUniCam[1] === cam.pos[1] && lastUniCam[2] === cam.pos[2];
@@ -989,7 +1005,7 @@ function prepare(W, H, cssH, force = false, fast = false) {
     }
     if (sky) { pass.setBindGroup(0, skyGroup); pass.setBindGroup(1, group); pass.setPipeline(pipes.sky); pass.draw(3); }
   };
-  return { vp, near, n, nf, encode, shadow: (enc, ts) => sunShadowDraw(enc, fly, n, nf, ts) };
+  return { vp, near, n, nf, list, fly, encode, shadow: (enc, ts) => sunShadowDraw(enc, fly, n, nf, ts) };
 }
 
 // 画面の描画用のテクスチャ
@@ -1006,9 +1022,11 @@ let fastTex = null;        // 動かしている間に描くテクスチャ（re
 let animTex = null;
 const godrays = GODRAYS > 0 ? makeGodrays(device, HDR ? SCENE_FMT : format, HDR) : null;
 // 被写界深度（gpu-dof.js）: ?dof=1 などで強さ（最大のぼけの半径。1 で画面の高さの 1.2%）、?focus= でピントの距離 [m]（なければ
-// 画面の真ん中に合わせる）。F キーで入れる・切る
+// 画面の真ん中に合わせる）。F キーか設定画面で入れる・切る。切っても強さ（dofSize）は覚えておき、入れると元の強さに戻る。
+// ?dofoff=1 なら、強さだけ ?dof= で決めて、切った状態で始める（設定画面が使う）
 const dofPass = typeof makeDof === 'function' ? makeDof(device, HDR ? SCENE_FMT : format, HDR) : null;
-let dofK = dofPass ? Math.max(num('dof', 0), 0) : 0;
+let dofSize = num('dof', 0) > 0 ? num('dof', 0) : 1;
+let dofK = dofPass && num('dof', 0) > 0 && params.get('dofoff') !== '1' ? dofSize : 0;
 const DOF_FOCUS = Math.max(num('focus', 0), 0);
 const dofU = (near, oit) => ({ strength: dofK * 0.012, focus: DOF_FOCUS, near, splat: oit.sdepthView });
 // 夜景と、昼の google・?light= のときに画面に足す効果（gpu-look-passes.js: 光のにじみ、浮動小数点の画面を画面の色に戻す
@@ -1045,11 +1063,12 @@ if (SAMPLES > 1 && !bloom && !HDR) pipeFor(format, 'fs');   // 引き伸ばす�
 let oitMain = null;        // 木をためるテクスチャ（resize で作る）
 let lastCam = '', movedAt = -Infinity, stillTimer = 0;
 function resize() {
-  const dpr = devicePixelRatio || 1;
+  const dpr = pixelRatio();
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
   if (w === W && h === H) return;
   W = canvas.width = w; H = canvas.height = h;
   if (msaaTex) msaaTex.destroy();
+  dropKept();
   if (depthTex) depthTex.destroy();
   if (fastTex) fastTex.destroy();
   if (animTex) { animTex.destroy(); animTex = null; }
@@ -1058,9 +1077,11 @@ function resize() {
   sceneTex = HDR || godrays || looks.any || dofK > 0 ? device.createTexture({ size: [W, H], format: SCENE_FMT, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING }) : null;
   sceneView = sceneTex ? sceneTex.createView() : null;
   fastTex = SAMPLES > 1 ? fastTextures(W, H) : null;
-  msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT }) : null;
+  msaaTex = SAMPLES > 1 ? device.createTexture({ size: [W, H], format: SCENE_FMT, sampleCount: SAMPLES,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST }) : null;
   msaaView = msaaTex ? msaaTex.createView() : null;
-  depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING });
+  depthTex = device.createTexture({ size: [W, H], format: DEPTH, sampleCount: SAMPLES,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
   depthView = depthTex.createView();
   depthOnlyView = depthTex.createView({ aspect: 'depth-only' });
   if (oitMain) oitMain.destroy();
@@ -1092,15 +1113,40 @@ function oitTextures(w, h, samples) {
 // 1 回分を描く: 空・地面・建物 → 木を重みつきでためる → 木を重ねる。
 // t: { pipes, color, resolve（MSAA のとき画面）, depth, oit, ms（MSAA で描くか）, out（できあがりを書く所）, size（[幅, 高さ]） }
 let aerialKey = '';       // 前にかすみの表を計算したときの条件（drawScene）
+// 動かないもの（空・地面・建物）を描いた結果を取っておく。車と電車だけが動いている間は、毎コマそれを写して、車だけを
+// 描き足す（前は、変わらない建物と地面を毎コマ描き直していて、GPU の時間の 6 割ほどを使っていた）。取っておくのは
+// MSAA の色と深さそのままなので、できる絵は全部描いたときと同じ。使うのは、画面ごとの値（カメラ・明るさなど）・描く
+// タイル・影・かすみの表が前のコマと同じで、雲の平均も取り終えたときだけ。画面が大きいときはメモリを使いすぎるので
+// しない（1 画素 48 バイトほど）。?keep=0 でしない
+const KEEP = params.get('keep') !== '0' && SAMPLES > 1, KEEP_MAX_PX = 4.2e6;
+const kept = { color: null, depth: null, ready: false, data: null, list: null, fly: null, group: null, hits: 0 };
+let sceneChanged = true, frameNow = null;    // sceneChanged: 車と電車のほかに描き直すわけがあった、frameNow: このコマの画面ごとの値
+function dropKept() {
+  if (kept.color) { kept.color.destroy(); kept.depth.destroy(); }
+  Object.assign(kept, { color: null, depth: null, ready: false, data: null });
+}
+// 動かないものが前のコマと同じか（同じでなければ、このコマのものを覚える）
+function sameScene(frame) {
+  const list = [], fly = [];
+  for (let i = 0; i < frame.n; i++) { const e = frame.list[i]; list.push(e.t.bind, e.t.vbuf, e.fallback, ...e.rect); }
+  for (let j = 0; j < frame.nf; j++) fly.push(frame.fly[j].t.model, frame.fly[j].mask);
+  const eq = (a, b) => !!a && a.length === b.length && a.every((v, i) => v === b[i]);
+  const same = !sceneChanged && kept.group === groupMain && eq(kept.data, frameNow) && eq(kept.list, list) && eq(kept.fly, fly);
+  Object.assign(kept, { data: frameNow, list, fly, group: groupMain });
+  if (!same) kept.ready = false;
+  return same;
+}
 function drawScene(enc, frame, t, timestamps) {
   // 建物の影の地図（SHADOWS のとき）。描いたら、GPU の時間の測り始めはこのパスで
   let tsBegin = frame.shadow(enc, timestamps) ? null : timestamps;
+  // 動かないものを取っておいてよいか（keep）、取っておいたものを使えるか（hit）
+  let keep = !!t.keep && sameScene(frame) && tsBegin === timestamps;
   // かすみの表（fr は frameMain。画面の向きは同じなので、カーソルの下の点を探すときもこれを使う）。表はカメラ・
   // 太陽・色合い・雲（と雲の影の地図）だけで決まるので、それが前と同じなら計算しない（カメラを止めて波や夜景の車だけが
   // 動いている間は、毎コマ同じ表を計算し直していた）。計算したら、GPU の時間の測り始めはこのパスで
   const ak = frame.vp.join() + cam.pos.join() + atmoReady + look + (CN && cloudsOn && cloudReady) + shadowKey;
   if (ak !== aerialKey) {
-    aerialKey = ak;
+    aerialKey = ak; keep = false;
     const cp = enc.beginComputePass(tsBegin ? { timestampWrites: { querySet: tsBegin, beginningOfPassWriteIndex: 0 } } : undefined);
     cp.setPipeline(aerialPipe); cp.setBindGroup(0, lutGroup); cp.setBindGroup(1, groupAer);
     cp.dispatchWorkgroups(LUT / 4, LUT / 4, LUT / 4);
@@ -1113,7 +1159,7 @@ function drawScene(enc, frame, t, timestamps) {
     // 影の地図（カメラが 1 km 動いたときだけ）
     const anchor = shadowAnchor().join() + (atmoReady ? 'a' : '');
     if (anchor !== shadowKey) {
-      shadowKey = anchor;
+      shadowKey = anchor; keep = false;
       const sp = enc.beginComputePass();
       sp.setPipeline(shadowPipe); sp.setBindGroup(0, shadowGroup); sp.setBindGroup(1, groupLut);
       sp.dispatchWorkgroups(512 / 8, 512 / 8);
@@ -1122,33 +1168,63 @@ function drawScene(enc, frame, t, timestamps) {
     const c = cloudTarget(t.size[0], t.size[1]);
     const ready = atmoReady ? 'a' : '';
     const camKey = Array.from(frame.vp).join() + cam.pos.join() + ready;
-    const sk = cloudAccumStep(c.sky, camKey, frame.vp, cam.pos, ready);
-    const pc = enc.beginRenderPass({ colorAttachments: [{ view: sk.write, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
-      timestampWrites: tsBegin ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined });
-    pc.setPipeline(cloudPipe);
-    c.sky._pcBG = c.sky._pcBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudPassLayout, entries: [...noiseResources,
-      { binding: 16, resource: c.sky.views[idx] }, { binding: 17, resource: { buffer: c.sky.uni } }] }));
-    c.sky._skyBG = c.sky._skyBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudLayout, entries: [
-      { binding: 10, resource: c.sky.views[idx] }, { binding: 11, resource: cloudSampler }] }));
-    const skIdx = sk.write === c.sky.views[0] ? 0 : 1;
-    pc.setBindGroup(0, c.sky._pcBG[1 - skIdx]);
-    pc.setBindGroup(1, groupMain); pc.draw(3);
-    pc.end();
-    skyGroup = c.sky._skyBG[skIdx];
+    if (!(keep && kept.ready)) {      // 取っておいたものには、平均し終えた雲の空も入っている
+      const sk = cloudAccumStep(c.sky, camKey, frame.vp, cam.pos, ready);
+      const pc = enc.beginRenderPass({ colorAttachments: [{ view: sk.write, loadOp: 'clear', storeOp: 'store', clearValue: [0, 0, 0, 0] }],
+        timestampWrites: tsBegin ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined });
+      pc.setPipeline(cloudPipe);
+      c.sky._pcBG = c.sky._pcBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudPassLayout, entries: [...noiseResources,
+        { binding: 16, resource: c.sky.views[idx] }, { binding: 17, resource: { buffer: c.sky.uni } }] }));
+      c.sky._skyBG = c.sky._skyBG || [0, 1].map(idx => device.createBindGroup({ layout: cloudLayout, entries: [
+        { binding: 10, resource: c.sky.views[idx] }, { binding: 11, resource: cloudSampler }] }));
+      const skIdx = sk.write === c.sky.views[0] ? 0 : 1;
+      pc.setBindGroup(0, c.sky._pcBG[1 - skIdx]);
+      pc.setBindGroup(1, groupMain); pc.draw(3);
+      pc.end();
+      skyGroup = c.sky._skyBG[skIdx];
+      if (c.sky.n < 64) keep = false;
+    }
     // カメラが地上 600 m（いちばん低い雲の層の底の少し下）より高いときは、地面や建物の手前の雲も
     cloudOverNow = geodetic(cam.pos)[2] > 600 ? { c, camKey, ready } : null;
   }
-  const p1 = enc.beginRenderPass({
-    colorAttachments: [{ view: t.color, resolveTarget: t.resolve, loadOp: 'clear', storeOp: t.resolve ? 'discard' : 'store',
-      clearValue: [0, 0, 0, 1] }],
-    depthStencilAttachment: { view: t.depth, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0,
-      stencilLoadOp: 'clear', stencilStoreOp: 'store', stencilClearValue: 0 },
-    // 描き始めの時刻は、雲を描くときは雲の画像のパスで記録する
-    timestampWrites: tsBegin && !cloudsNow ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined,
-  });
-  frame.encode(p1, t.pipes, groupMain);
-  if (TF) TF.draw(p1, frame.vp, t.ms ? SAMPLES : 1, groupMain, t.size[1]);
-  p1.end();
+  if (!keep) kept.ready = false;
+  const depthLoad = { view: t.depth, depthLoadOp: 'load', depthStoreOp: 'store', stencilLoadOp: 'load', stencilStoreOp: 'store' };
+  const hit = keep && kept.ready, whole = { width: t.size[0], height: t.size[1] };
+  if (hit) {
+    kept.hits++;
+    // 写す時間も測るよう、空のパスで測り始めを記録する
+    if (tsBegin) enc.beginComputePass({ timestampWrites: { querySet: tsBegin, beginningOfPassWriteIndex: 0 } }).end();
+    enc.copyTextureToTexture({ texture: kept.color }, { texture: t.colorTex }, whole);
+    enc.copyTextureToTexture({ texture: kept.depth }, { texture: t.depthTex }, whole);
+  } else {
+    const p1 = enc.beginRenderPass({
+      colorAttachments: [{ view: t.color, resolveTarget: keep ? undefined : t.resolve, loadOp: 'clear', storeOp: t.resolve && !keep ? 'discard' : 'store',
+        clearValue: [0, 0, 0, 1] }],
+      depthStencilAttachment: { view: t.depth, depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 0,
+        stencilLoadOp: 'clear', stencilStoreOp: 'store', stencilClearValue: 0 },
+      // 描き始めの時刻は、雲を描くときは雲の画像のパスで記録する
+      timestampWrites: tsBegin && !cloudsNow ? { querySet: tsBegin, beginningOfPassWriteIndex: 0 } : undefined,
+    });
+    frame.encode(p1, t.pipes, groupMain);
+    if (TF && !keep) TF.draw(p1, frame.vp, t.ms ? SAMPLES : 1, groupMain, t.size[1]);
+    p1.end();
+    if (keep) {
+      if (!kept.color) {
+        const make = fmt => device.createTexture({ size: t.size, format: fmt, sampleCount: SAMPLES,
+          usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST });
+        kept.color = make(SCENE_FMT); kept.depth = make(DEPTH);
+      }
+      enc.copyTextureToTexture({ texture: t.colorTex }, { texture: kept.color }, whole);
+      enc.copyTextureToTexture({ texture: t.depthTex }, { texture: kept.depth }, whole);
+      kept.ready = true;
+    }
+  }
+  if (keep) {
+    const pc = enc.beginRenderPass({ colorAttachments: [{ view: t.color, resolveTarget: t.resolve, loadOp: 'load', storeOp: 'discard' }],
+      depthStencilAttachment: depthLoad });
+    if (TF) TF.draw(pc, frame.vp, SAMPLES, groupMain, t.size[1]);
+    pc.end();
+  }
   let overView = null;
   if (cloudsNow && cloudOverNow) {
     const { c, camKey, ready } = cloudOverNow, ov = cloudAccumStep(c.over, camKey, frame.vp, cam.pos, ready), k = t.ms ? 0 : 1;
@@ -1234,7 +1310,7 @@ function pickTerrain(x, y) {
   return p;
 }
 function encodePick(enc, frame) {
-  const { x, y } = pickReq.req, dpr = devicePixelRatio || 1;
+  const { x, y } = pickReq.req, dpr = pixelRatio();
   const nx = (2 * (x * dpr + 0.5)) / W - 1, ny = 1 - (2 * (y * dpr + 0.5)) / H;
   const PM = new Float64Array([W, 0, 0, 0, 0, H, 0, 0, 0, 0, 1, 0, -nx * W, -ny * H, 0, 1]);
   device.queue.writeBuffer(framePick, 0, frameData(frame.vp, PM));
@@ -1323,14 +1399,15 @@ function render() {
   if (CN && cloudsOn && !cloudReady && cloudPipesReady) cloudGenTick();
   const now = performance.now(), key = cam.pos.join() + cam.dir.join() + cam.up.join();
   if (key !== lastCam) { lastCam = key; movedAt = now; }
-  const fast = SAMPLES > 1 && now - movedAt < STILL_MS;
+  const fast = SAMPLES > 1 && pipesOne && now - movedAt < STILL_MS;
   const frame = prepare(W, H, canvas.clientHeight, false, fast);
   updateCityGlow();
-  device.queue.writeBuffer(frameMain, 0, frameData(frame.vp));
+  frameNow = frameData(frame.vp).slice();
+  device.queue.writeBuffer(frameMain, 0, frameNow);
   // 車と電車を進める。車と電車だけが動いている間も、止まった画面と同じく MSAA で描く（1 倍で描くと、小さな灯火や車の縁が
   // 画素の格子をまたぐたびにちらついた）
   if (TF) TF.update(now);
-  const waves = SAMPLES > 1 && !fast && waveAnim();     // 波だけが動いている（animTex に 1 倍で描く）
+  const waves = SAMPLES > 1 && pipesOne && !fast && waveAnim();     // 波だけが動いている（animTex に 1 倍で描く）
   drawMode = fast ? 'move' : waves ? 'waves' : 'still';
   if (fast) { clearTimeout(stillTimer); stillTimer = setTimeout(() => { dirty = true; }, STILL_MS + 10); }
   const ms = fast ? null : msaaTex;
@@ -1351,7 +1428,8 @@ function render() {
   } else {
     const target = sceneView || screen;
     drawScene(enc, frame, { pipes: pipesMain, color: ms ? msaaView : target, resolve: ms ? target : undefined,
-      depth: depthView, depthOnlyView, oit: oitMain, ms: SAMPLES > 1 && !!ms, out: target, size: [W, H], depthTex }, query && query.set);
+      depth: depthView, depthOnlyView, oit: oitMain, ms: SAMPLES > 1 && !!ms, out: target, size: [W, H], depthTex,
+      colorTex: msaaTex, keep: KEEP && !!ms && !!TF && TF.active && W * H <= KEEP_MAX_PX }, query && query.set);
     if (sceneTex) {
       // 光芒を足す（にじみもあれば、光芒を足した画面ににじみを足す）
       const sunR = godraySun(frame.vp), useBloom = looks.activeBloom(look);
@@ -1366,7 +1444,7 @@ function render() {
       else if (src) blit(enc, HDR ? hdrTonePipe : pipeFor(format, 'fs'), src === sceneTex ? sceneView : src.createView(), screen);
     }
   }
-  const picking = pickReq && !pickBusy && canPick;
+  const picking = pickReq && !pickBusy && canPick && pipesOne;
   if (picking) encodePick(enc, frame);
   let rb = null;
   if (query) {
@@ -1395,6 +1473,7 @@ function render() {
 // 進まなくなったら（2.5 秒、残りが減らない）待たずに撮る（最大 12 秒。間に合わない所は、読んである粗いタイルで写す）
 let shooting = null;
 async function shot(SW, SH) {
+  await pipesOneP;
   const lim = device.limits.maxTextureDimension2D, f = Math.min(1, lim / Math.max(SW, SH));
   SW = Math.round(SW * f); SH = Math.round(SH * f);
   const color = device.createTexture({ size: [SW, SH], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
@@ -1469,11 +1548,12 @@ let prefetchAt = -Infinity;
 function prefetch(now) {
   if (now - prefetchAt < 100) return;
   prefetchAt = now;
-  const dpr = devicePixelRatio || 1;
+  const dpr = pixelRatio();
   const w = Math.max(1, Math.round(canvas.clientWidth * dpr)), h = Math.max(1, Math.round(canvas.clientHeight * dpr));
   const aspect = w / h, wvp = viewProj(w, h, SEL_WIDE).vp;
   selectGround(wvp, h, aspect);
   selectFlyover(frustumPlanes(wvp), canvas.clientHeight, aspect);
+  if (TF) TF.prefetch();
 }
 function tick(now) {
   if (!pipesMain || !TX.upReady) {
@@ -1496,13 +1576,23 @@ function tick(now) {
   // 選び直すべきなのに、まだ選び直していないとき（selStale）も、読み込み中と同じに 0.1 秒おきに描く（タイルが届いても、
   // 前に選んでから SEL_SOFT_MS たっていないと選び直さない。そのまま何も起きないと描くのが止まり、遠くの地面が粗いまま残った）
   const loading = GR.active > 0 || FL.flyActive > 0 || uploads.length > 0 || selStale;
-  if (!shooting && (dirty || busy || (loading && now - lastLoadFrame > 100))) {
-    dirty = false;
+  if (!shooting && (dirty || carsDirty || busy || (loading && now - lastLoadFrame > 100))) {
+    sceneChanged = dirty || !!busy;
+    dirty = carsDirty = false;
     if (loading) lastLoadFrame = now;
     try { render(); } catch (e) { console.error(e); }
   }
   requestAnimationFrame(tick);
 }
+
+// 描くパイプラインを作り始め、タイルを読み始めてから、それを待つ間に、車と電車の形を作る
+const pipesP = upReadyP.then(startPipes);
+const pipesOneP = pipesP.then(() => { const one = startPipesOne(); startCloudPipes(); return one; });
+pipesOneP.catch(e => console.error(e));
+prefetch(performance.now());
+await Promise.resolve();
+if (typeof makeTraffic === 'function') TF = makeTraffic(device, { params, cam, hostBase, FL, heightAt, ATMO_WGSL, frameLayout,
+  SCENE_FMT, DEPTH, SAMPLES, NIGHT, NIGHTLIKE, DUSK_K, HDR, fovy, pipesAfter: samples => samples === 1 && SAMPLES > 1 ? pipesP : upReadyP });
 
 Object.assign(GE, {
   cfg, cam, setView, fovy, geoid, heightAt, traffic: TF, pickTerrain, pickAsync, canvas, rayAt,
@@ -1510,9 +1600,10 @@ Object.assign(GE, {
   // 調べる用: Flyover のタイルの状態ごとの数（読み込み中・失敗・空・載せた など）
   flyStates: () => { const n = {}; const walk = t => { n[t.state] = (n[t.state] || 0) + 1; if (t.kids) t.kids.forEach(walk); }; flyRoots.forEach(walk); return n; }, capturedOf, capturedKnown, z20Key, shot, rawMode: RAW,
   redraw: () => { dirty = true; }, rendered: () => rendered,
-  // 被写界深度: dof() で今の強さ（0 なら切ってある）、setDof(k) で強さを変える（0 で切る）
-  dofAvailable: !!dofPass, dof: () => dofK,
-  setDof: k => { if (!dofPass) return; const had = dofK > 0; dofK = Math.max(k, 0); if (!had && dofK > 0 && !sceneTex) W = 0; dirty = true; },
+  // 被写界深度: dof() で今の強さ（0 なら切ってある）、setDof(k) で強さを変える（0 で切る）、
+  // dofSize() は切っていても覚えている強さ、toggleDof() で、その強さのまま入れる・切る
+  dofAvailable: !!dofPass, dof: () => dofK, dofSize: () => dofSize, toggleDof: () => GE.setDof(dofK > 0 ? 0 : dofSize),
+  setDof: k => { if (!dofPass) return; const had = dofK > 0; dofK = Math.max(k, 0); if (dofK > 0) dofSize = dofK; if (!had && dofK > 0 && !sceneTex) W = 0; dirty = true; },
   cloudsAvailable: CN, clouds: () => cloudsOn,
   setClouds: on => { cloudsOn = on; try { localStorage.setItem('clouds', on ? '1' : '0'); } catch (e) { /* */ } dirty = true; },
   look: () => look, appleOnly: APPLE_ONLY, setLook: name => {
@@ -1529,7 +1620,7 @@ Object.assign(GE, {
   },
   atmosphere: ATMOSPHERE, mode2D: false,
   pending: () => GR.active + FL.flyActive + uploads.length + groundUploads.length, shooting: () => !!shooting,
-  stats: () => ({ gpuMs, cpuMs, drawMode, atmo: atmoInfo, clouds: cloudInfo, season: { ...seasonStat }, hevcDecode: { ...hevcStat }, ...stats, groundTiles: GR.loadedCount, flyModels: FL.flyModels, flyActive: FL.flyActive, uploads: uploads.length, groundUploads: groundUploads.length, upSubmits: TX.upSubmits, active: GR.active,
+  stats: () => ({ gpuMs, cpuMs, kept: kept.hits, drawMode, atmo: atmoInfo, clouds: cloudInfo, season: { ...seasonStat }, hevcDecode: { ...hevcStat }, ...stats, groundTiles: GR.loadedCount, flyModels: FL.flyModels, flyActive: FL.flyActive, uploads: uploads.length, groundUploads: groundUploads.length, upSubmits: TX.upSubmits, active: GR.active,
     memMB: { ground: mem.ground / 1048576, fly: mem.fly / 1048576 }, hevc: FL.hevc, traffic: TF && TF.stats(), bc: BC, opfs: opfsCache ? opfsCache.stats() : null }),
 });
 // 夜景では車の光を動かすので、止まっていても 0.1 秒ごとに描き直す（?traffic=0 で止める）
@@ -1537,8 +1628,7 @@ if (NIGHT && TRAFFIC) setInterval(() => { dirty = true; }, 100);
 // 水面の波を動かす（google のとき）。毎秒 20 コマ（波はゆっくりなので、30 コマと見分けにくく、GPU の時間が 3 分の 2 になる）
 if (WATER) setInterval(() => { if (waveAnim() && !document.hidden) dirty = true; }, 50);
 // 車と電車を動かす（近くに走っているものがあるときと、道路と線路を読んでいる間だけ、毎秒 30 コマ）
-if (TF && TF.on) setInterval(() => { if (!document.hidden && (TF.active || TF.pending)) dirty = true; }, 33);
-const pipesP = upReadyP.then(startPipes);
+if (TF && TF.on) setInterval(() => { if (!document.hidden && (TF.active || TF.pending)) carsDirty = true; }, 33);
 requestAnimationFrame(tick);
 await pipesP;
 return GE;

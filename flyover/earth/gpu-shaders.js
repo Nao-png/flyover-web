@@ -230,6 +230,7 @@ struct U { mvp: mat4x4f, p: vec4f, east: vec4f, north: vec4f, off: vec4f, rc: ve
 @group(0) @binding(5) var roadTex: texture_2d<f32>;  // 夜景: タイルの範囲を上から見た道路（赤: 道路、緑: 高架、青: 投光器の範囲、アルファ: 夜の明るさ。osm.py）
 @group(0) @binding(6) var areaTex: texture_2d<f32>;
 @group(0) @binding(9) var dirTex: texture_2d<f32>;   // 夜景: 道路の向き（osm.py の direction。赤と緑が 2 倍の角度、青が横切る位置）
+@group(0) @binding(10) var lampTex: texture_2d<f32>;  // 夜景: 左半分はいちばん近い街灯までのずれ、右半分は建物（osm.py の OSM.lamps。補間しない）
 @group(0) @binding(7) var waveTex: texture_3d<f32>;   // 水面の波の傾き（WATER のとき。makeWaveData）
 @group(0) @binding(8) var waveSamp: sampler;          // くり返して引く（時間の向きも）  // 夜景: 範囲（赤: 水面、緑: 商業地、青: 線路と駅、アルファ: 競技場。osm.py の areas）
 @group(1) @binding(7) var sunShadowTex: texture_depth_2d;      // 建物の影の地図（SHADOWS のとき。ほかは 1 画素）
@@ -440,7 +441,15 @@ fn oitWeight(a: f32, fz: f32) -> f32 {
   // メインデッキ（140 m）より下は、メッシュの鉄骨が照らされていて、スプラットはその上の暗い影のようなもの（照らすと、
   // 鉄骨の模様が消えて平らな橙の板になった）。それより上だけ
   ${LANDMARKS.map(([lat, lon, h0]) => { const b = ecef(lat * RAD, lon * RAD, h0); return `win *= smoothstep(130.0, 150.0, dot(world - ${v3w(b)}, ${v3w(norm(b))}));`; }).join(' ')}
-  let rgb = atmoApplyLin(pow(cloudShade(lightRgb(linearToSrgb(lin), lit, n), lit, cloudShadow(i.rel)), vec3f(2.2))
+  // 街灯の光は、木と、壁に重なったスプラットにも当てる
+  let fpS = length(fwidth(i.rel));
+  let hgS = groundHeight(i.local);
+  let base = pow(cloudShade(lightRgb(linearToSrgb(lin), lit, n), lit, cloudShadow(i.rel)), vec3f(2.2));
+  let vegS = vegOf(linearToSrgb(lin));
+  let albS = clamp(base / max(fr.lsky.xyz, vec3f(1e-4)), vec3f(0.0), vec3f(0.6));
+  let lampS = (lampLight(i.local, n, max(hgS, 0.0), albS, vegS, 0.0) * (1.0 - smoothstep(2.0, 6.0, fpS)) + spillLight(i.local, n, hgS, linearToSrgb(lin), albS))
+            * select(0.0, 1.0, u.p.w > 0.5) * ${NIGHT_GAIN} * ${f4(DUSK_K)};
+  let rgb = atmoApplyLin(base + lampS
                          + win * ${NIGHT_GAIN} * clamp(0.15 + 6.0 * dot(lin, vec3f(0.2126, 0.7152, 0.0722)), 0.15, 1.5),   // 鉄骨の色の明るさで濃淡（平らな橙の板にならないよう）
                          i.at, i.as_ + nightHaze() * (1.0 - i.at));`
           : `let rgb = ${HDR ? 'atmoApplySrgb(' : 'atmoApply('}cloudShade(lightRgb(linearToSrgb(lin), lit, n), lit, cloudShadow(i.rel)), i.at, i.as_);`}

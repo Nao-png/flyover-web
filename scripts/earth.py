@@ -11,6 +11,11 @@ import argparse
 import os
 import sys
 
+# numpy の行列計算（OpenBLAS）は、読み込んだときにコアの数だけ作業用のメモリを先に確保する（16 スレッドで、プロセスごとに
+# 0.5〜1 GB。作業プロセスと合わせて 6 GB になり、ブラウザーがメモリを確保できずに読み込みに失敗した）。小さな行列しか
+# 計算しないので 1 本にする（全部で 0.6 GB。作業プロセスにも引き継がれる）。numpy を読む前に決めておく
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from flyover import cache, earth  # noqa: E402

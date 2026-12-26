@@ -99,3 +99,38 @@ class Index:
             raise ValueError("木の節の数が合わない")
         for hs in self.heights.values():
             hs.sort()
+
+
+def heights(data):
+    """Index(data).heights と同じもの（データのある高さ区分だけ）を、範囲や端を調べずに速く作る。サーバーがタイルを取る前に
+    読むので、時間がかかるとそのまま最初のタイルが遅れる（街の目録は 2 万個ほどのタイルがあり、Index では 0.15 秒ほど）。"""
+    s = sections(data)
+    z0, y0, x0, deep, n = struct.unpack_from("<BIIBH", s[ROOTS], 0)
+    roots = struct.unpack_from(f"<{n}I", s[ROOTS], 12)
+    tree = struct.unpack_from(f"<{struct.unpack_from('<I', s[TREE], 0)[0]}H", s[TREE], 4)
+    kids = {}                       # 節の値 -> データのある子の (x, y, 高さ区分) の足す分（深さ優先の順に取り出せるよう、逆順）
+    out, pos = {}, 0
+    todo = [(z0, x0 + (e >> 8 & 0xfff), y0 + (e >> 20), e & 0xff) for e in reversed(roots)]
+    pop, push = todo.pop, todo.append
+    while todo:
+        z, x, y, h = pop()
+        key = (z, x, (1 << z) - 1 - y)
+        if key in out:
+            out[key].append(h)
+        else:
+            out[key] = [h]
+        if z > deep:                # 次の目録の根。あるかどうかだけ分かる
+            continue
+        m = tree[pos] & 0x5555
+        pos += 1
+        if m not in kids:
+            kids[m] = [(i & 1, i >> 1 & 1, i >> 2) for i in range(7, -1, -1) if m >> (2 * i) & 1]
+        z, x, y, h = z + 1, 2 * x, 2 * y, 2 * h
+        for dx, dy, dh in kids[m]:
+            push((z, x + dx, y + dy, h + dh))
+    if pos != len(tree):
+        raise ValueError("木の節の数が合わない")
+    for hs in out.values():
+        if len(hs) > 1:
+            hs.sort()
+    return out

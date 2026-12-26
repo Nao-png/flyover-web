@@ -17,7 +17,7 @@ LIMIT_GB = 30
 KEEP = 0.9              # 超えたら、上限のこの割合まで減らす（毎回少しずつ消さなくて済むよう）
 EVERY = 1800            # 数え直す間隔 [秒]
 TOUCH = 86400           # 更新時刻を直すのは、これより古いときだけ [秒]（読むたびに書かないよう）
-KINDS = re.compile(r"glb\w*|c3m|r3d|r3dshade\w*|style\d+|osm|blackmarble|carve")
+KINDS = re.compile(r"glb\w*|c3m|r3d|r3dshade\w*|style\d+|osm|blackmarble|carve|rails")
 
 
 def read(path):

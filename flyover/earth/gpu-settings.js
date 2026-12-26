@@ -23,6 +23,11 @@ function gpuLookSettings(o) {
   // ?light=: 撮ったときの日なたと日かげを取り除いて、別の光で描き直す（今のビューアと同じ値と式）
   const LIGHTS = {
     morning: { sun: [100, 18], sunColor: [1.25, 1.05, 0.8], sky: [0.42, 0.5, 0.66] },
+    // 昼: 写真に写っている影を取り除いて、昼の太陽で影を落とし直す（写真は太陽の高い昼に撮ったものが多く、そのままでは影が短い）。
+    // 太陽は南南西の 45°。写真も昼に撮ったものなので、日かげの面が写真と近く、影を取り除いた跡が目立たない。水平な日なたの
+    // 明るさが写真と同じ（sky + sunColor × sin 45° = 1）で、日かげは写真（0.10・0.15・0.17。sunlight.js の SHADE）の 2 倍の
+    // 明るさにする（写真と同じでは、日かげの壁の並ぶ通りが暗く沈んだ）。fixed: 大気の表ができても、この値のまま使う
+    day: { sun: [200, 45], sunColor: [1.131, 0.99, 0.933], sky: [0.2, 0.3, 0.34], fixed: true },
     evening: { sun: [255, 9], sunColor: [1.5, 0.78, 0.4], sky: [0.34, 0.3, 0.45] },
     cloudy: { sun: null, sky: [0.92, 0.95, 1.0] },
     night: { sun: null, sky: [0.007, 0.010, 0.022] },
@@ -47,10 +52,10 @@ function gpuLookSettings(o) {
   // ?light=night では窓に明かりをともす。サーバーに night=1 で頼むと、日の当たり方の画像の緑にガラスの地図（項目 8。
   // ガラス張りの壁や窓が黒い）が入る（flyover/glb.py）。?windows=0 で明かりなし、?windows=0.5 などで明かりの数の割合（既定 0.7）
   const NIGHT = NIGHTLIKE && params.get('windows') !== '0';
-  // ?light= の朝・夕方・曇り・?sun= の水面を、空を映す面として描き直す（waterLin）。水面は OpenStreetMap の水面の画像
+  // ?light= の朝・昼・夕方・曇り・?sun= の水面を、空を映す面として描き直す（waterLin）。水面は OpenStreetMap の水面の画像
   // （/api/areas/、夜景と同じもの）で見分ける。夜は夜景の水面の描き方があるので使わない。?water=0 で使わない
   const WATER = (!light || (!light.check && !NIGHTLIKE)) && params.get('water') !== '0';
-  // 太陽のある光（?light=morning・evening・?sun=）では、建物の影を今の太陽で落とす（影の地図。sunShadow）。写真の影は
+  // 太陽のある光（?light=morning・day・evening・?sun=）では、建物の影を今の太陽で落とす（影の地図。sunShadow）。写真の影は
   // 取り除いてあるので、影の地図がないと建物の影がなくなる。?shadows=0 で使わない
   const SHADOWS = !!(light && light.sun && !light.check) && params.get('shadows') !== '0';
   const SHADOW_N = SHADOWS ? 4096 : 1;
